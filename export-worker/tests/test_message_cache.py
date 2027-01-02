@@ -1,10 +1,12 @@
 
+import errno
 import os
 import sqlite3
 import time
 import pytest
 import asyncio
-from unittest.mock import AsyncMock, patch
+from functools import partial
+from .redis_fixture import redis_client
 
 import aiosqlite
 
@@ -34,14 +36,18 @@ async def cache(tmp_path):
 
 
 @pytest.mark.asyncio
-async def test_slow_redis_publish_does_not_block_another_write_to_same_chat(cache, monkeypatch):
+async def test_slow_redis_publish_does_not_block_another_write_to_same_chat(cache, monkeypatch, redis_client):
     publishing = asyncio.Event()
     release = asyncio.Event()
+
+    cache.redis_client = redis_client
+    publish_ranges = cache._publish_cache_ranges_to_redis
 
     async def publish(chat_id):
         if not publishing.is_set():
             publishing.set()
             await release.wait()
+        await publish_ranges(chat_id)
 
     monkeypatch.setattr(cache, "_publish_cache_ranges_to_redis", publish)
     first = asyncio.create_task(cache.store_messages(123, _make_messages([1])))
@@ -53,6 +59,7 @@ async def test_slow_redis_publish_does_not_block_another_write_to_same_chat(cach
     finally:
         release.set()
         await first
+    assert await redis_client.get("cache:ranges:123") == "[[1,2]]"
 
 
 @pytest.mark.asyncio
@@ -75,12 +82,24 @@ async def test_writer_and_read_pool_have_30_second_busy_timeout(tmp_path, monkey
 @pytest.mark.asyncio
 async def test_cache_connection_closes_when_busy_timeout_setup_fails(monkeypatch):
     import message_cache as cache_module
-    conn = AsyncMock()
-    conn.execute.side_effect = sqlite3.OperationalError("synthetic pragma failure")
-    monkeypatch.setattr(cache_module.aiosqlite, "connect", AsyncMock(return_value=conn))
-    with pytest.raises(sqlite3.OperationalError, match="synthetic pragma failure"):
-        await cache_module._connect_cache_db("synthetic.db")
-    conn.close.assert_awaited_once()
+
+    opened = []
+
+    def guarded_connection(*args, **kwargs):
+        connection = sqlite3.Connection(*args, check_same_thread=False, **kwargs)
+        connection.set_authorizer(
+            lambda action, name, *_: sqlite3.SQLITE_DENY
+            if action == sqlite3.SQLITE_PRAGMA and name == "busy_timeout" else sqlite3.SQLITE_OK
+        )
+        opened.append(connection)
+        return connection
+
+    monkeypatch.setattr(aiosqlite, "connect", partial(aiosqlite.connect, factory=guarded_connection))
+    with pytest.raises(sqlite3.DatabaseError, match="not authorized"):
+        await cache_module._connect_cache_db(":memory:")
+    [connection] = opened
+    with pytest.raises(sqlite3.ProgrammingError, match="closed"):
+        connection.execute("SELECT 1")
 
 
 @pytest.mark.asyncio
@@ -151,12 +170,18 @@ class TestStoreAndRetrieve:
 
         await cache.store_messages(123, _make_messages([51, 52]), topic_id=8)
         await cache.store_messages(123, _make_messages([100, 101]), topic_id=7)
-        with patch.object(cache._db, "execute", wraps=cache._db.execute) as execute:
+        statements = []
+        await cache._db.set_trace_callback(statements.append)
+        try:
             for start in range(90, 0, -10):
                 await cache.store_messages(123, [_make_msg(i, "Текст 🌍") for i in range(start, start + 10)],
                                            topic_id=7)
             await cache.store_messages(123, _make_messages([103, 102]), topic_id=7)
-            assert all(call.args[0] != _CHAT_META_SIZE_SELECT_SQL for call in execute.call_args_list)
+        finally:
+            await cache._db.set_trace_callback(None)
+        assert any("INSERT" in sql.upper() for sql in statements)
+        recount = _CHAT_META_SIZE_SELECT_SQL.split("WHERE")[0].strip()
+        assert not any(recount in sql for sql in statements)
         await check_totals()
         await cache.store_messages(123, [_make_msg(52, "edited"), _make_msg(104)], topic_id=7)
         await check_totals()
@@ -239,7 +264,7 @@ class TestStoreAndRetrieve:
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize("version", ["2", "3"])
-    async def test_optional_metadata_preserves_text_and_checked_gaps(self, tmp_path, version):
+    async def test_optional_metadata_preserves_text_and_checked_gaps(self, tmp_path, version, redis_client):
         db_path = str(tmp_path / "metadata.db")
         first = MessageCache(db_path=db_path)
         await first.initialize()
@@ -254,14 +279,15 @@ class TestStoreAndRetrieve:
             await first.close()
 
         reopened = MessageCache(db_path=db_path)
-        redis = AsyncMock()
-        reopened.redis_client = redis
+        reopened.redis_client = redis_client
+        await redis_client.set("cache:ranges:123", "[[1,1]]")
         await reopened.initialize()
         try:
             assert [msg.text for msg in await reopened.get_messages(123, 1, 5)] == ["cached"]
             assert await reopened.get_cached_ranges(123) == [[1, 1]]
             assert await reopened.get_missing_ranges(123, 1, 5) == []
-            redis.delete.assert_not_awaited()
+            assert await redis_client.get("cache:ranges:123") == "[[1,1]]"
+            assert not any(cmd[0] == "DEL" for cmd in redis_client.commands)
         finally:
             await reopened.close()
 
@@ -307,7 +333,7 @@ class TestStoreAndRetrieve:
             await migrated.close()
 
     @pytest.mark.asyncio
-    async def test_version_migration_invalidates_redis_range_hints(self, tmp_path):
+    async def test_version_migration_invalidates_redis_range_hints(self, tmp_path, redis_client):
         db_path = str(tmp_path / "redis_hint_content.db")
         first = MessageCache(db_path=db_path)
         await first.initialize()
@@ -318,15 +344,15 @@ class TestStoreAndRetrieve:
         await first._db.commit()
         await first.close()
 
-        redis = AsyncMock()
-        redis.get.return_value = "public_chat"
+        await redis_client.set("canonical:-100123", "public_chat")
+        keys = ("cache:ranges:-100123", "cache:ranges:public_chat")
+        await redis_client.mset(dict.fromkeys(keys, "[[1,1]]"))
         migrated = MessageCache(db_path=db_path)
-        migrated.redis_client = redis
+        migrated.redis_client = redis_client
         await migrated.initialize()
         try:
-            redis.delete.assert_awaited_once_with(
-                "cache:ranges:-100123", "cache:ranges:public_chat"
-            )
+            assert redis_client.only_command("DEL") == keys
+            assert await redis_client.exists(*keys) == 0
         finally:
             await migrated.close()
 
@@ -441,25 +467,21 @@ class TestExportLines:
         await cache.store_messages(123, [_make_msg(1, text="First draft")], topic_id=7)
         await cache._db.execute("UPDATE messages SET format_version=0, formatted_line=NULL, filter_text=NULL")
         await cache._db.commit()
-        entered, release = asyncio.Event(), asyncio.Event()
-        persist = cache._backfill_export_lines
-
-        async def delayed(updates):
-            entered.set()
-            await release.wait()
-            return await persist(updates)
+        async def wait_for_writer():
+            while not cache._write_lock._waiters:
+                await asyncio.sleep(0)
 
         async def read(**kwargs):
             return [line async for line in cache.iter_export_lines(123, 1, 1, topic_id=7, **kwargs)]
 
-        with patch.object(cache, "_backfill_export_lines", side_effect=delayed):
+        async with cache._write_transaction():
             first = asyncio.create_task(read())
-            try:
-                await asyncio.wait_for(entered.wait(), 5)
-                await cache.store_messages(123, [_make_msg(1, text="Final revision")], topic_id=7)
-            finally:
-                release.set()
-                await asyncio.wait_for(first, 5)
+            await asyncio.wait_for(wait_for_writer(), 5)  # _touch is first in the FIFO.
+        # Reacquire behind _touch, before the reader can write its derived fields.
+        async with cache._write_transaction():
+            await asyncio.wait_for(wait_for_writer(), 5)  # Now blocked in backfill.
+            await cache.store_messages(123, [_make_msg(1, text="Final revision")], topic_id=7)
+        assert await asyncio.wait_for(first, 5) == ["20250101 First draft"]
         # The first stream can validly serve its earlier snapshot. Future ones must agree
         # with the new canonical message, including inclusion and exclusion filters.
         assert (await cache.get_messages(123, 1, 1, topic_id=7))[0].text == "Final revision"
@@ -493,9 +515,10 @@ class TestExportLines:
         await old.initialize()
         try:
             await old.store_messages(123, [_make_msg(7, text="canonical")])
-            with patch("message_cache.EXPORT_TEXT_FORMAT_VERSION", 1):
-                saved = await old.save_full_export_artifact(123, 0, 7, 1, str(source))
-                assert saved and Path(saved[0]).is_file()
+            saved = await old.save_full_export_artifact(123, 0, 7, 1, str(source))
+            assert saved and Path(saved[0]).is_file()
+            await old._db.execute("UPDATE export_artifacts SET format_version=1")
+            await old._db.commit()
         finally:
             await old.close()
 
@@ -641,7 +664,7 @@ class TestExportArtifacts:
         await c._touch(1, 0)
         assert await c._evict_impl() == 0
 
-    async def test_artifact_path_safety_and_unlink_edges(self, tmp_path, caplog, monkeypatch):
+    async def test_artifact_path_safety_and_unlink_edges(self, tmp_path, caplog):
         c = MessageCache(
             db_path=str(tmp_path / "artifact_paths.db"),
             artifact_dir=str(tmp_path / "artifacts"),
@@ -663,14 +686,10 @@ class TestExportArtifacts:
 
             c._unlink_artifact_file(str(safe_path))
 
-            safe_path.write_text("data", encoding="utf-8")
-
-            def fail_unlink(_):
-                raise OSError("cannot unlink")
-
-            monkeypatch.setattr(os, "unlink", fail_unlink)
+            safe_path.mkdir()
             with caplog.at_level("WARNING"):
-                c._unlink_artifact_file(str(safe_path))
+                assert c._unlink_artifact_file(str(safe_path)) is False
+            assert safe_path.is_dir()
             assert any("Failed to unlink export artifact" in r.message for r in caplog.records)
         finally:
             await c.close()
@@ -718,21 +737,14 @@ class TestExportArtifacts:
 
             orphan = root / "orphan.txt"
             orphan.write_text("orphan artifact", encoding="utf-8")
-            original_root = c._artifact_root
-            c._artifact_root = lambda: root
-
-            path_cls = type(root)
-            original_iterdir = path_cls.iterdir
-
-            def fail_iterdir(_self):
-                raise OSError("scan failed")
-
-            monkeypatch.setattr(path_cls, "iterdir", fail_iterdir)
+            original_artifact_dir = c.artifact_dir
+            c.artifact_dir = str(active)
             with caplog.at_level("WARNING"):
                 assert await c._cleanup_orphan_artifacts() == 0
             assert any("Failed to scan artifact root" in r.message for r in caplog.records)
-            monkeypatch.setattr(path_cls, "iterdir", original_iterdir)
+            c.artifact_dir = original_artifact_dir
 
+            path_cls = type(root)
             original_resolve = path_cls.resolve
 
             def fail_orphan_resolve(self, *args, **kwargs):
@@ -760,7 +772,8 @@ class TestExportArtifacts:
             assert await c._cleanup_orphan_artifacts() == 1
             assert not orphan.exists()
         finally:
-            c._artifact_root = original_root if "original_root" in locals() else c._artifact_root
+            if "original_artifact_dir" in locals():
+                c.artifact_dir = original_artifact_dir
             await c.close()
 
     async def test_small_file_does_not_create_artifact(self, tmp_path):
@@ -870,43 +883,68 @@ class TestExportArtifacts:
         await c.initialize()
         source = tmp_path / "source.txt"
         source.write_text("content", encoding="utf-8")
-        closed = []
+        synced = []
+        fsync = os.fsync
 
-        monkeypatch.setattr(os, "open", lambda *args, **kwargs: 12345)
-        monkeypatch.setattr(os, "fsync", lambda fd: None)
-        monkeypatch.setattr(os, "close", lambda fd: closed.append(fd))
+        def record_sync(fd):
+            fsync(fd)
+            synced.append((fd, os.fstat(fd).st_ino))
+
+        monkeypatch.setattr(os, "fsync", record_sync)
         try:
             saved = await c.save_full_export_artifact(1, 0, 1, 1, str(source))
-
             assert saved is not None
-            assert closed == [12345]
+            assert [inode for _, inode in synced] == [
+                os.stat(saved[0]).st_ino, os.stat(c.artifact_dir).st_ino,
+            ]
+            with pytest.raises(OSError) as closed:
+                os.fstat(synced[-1][0])
+            assert closed.value.errno == errno.EBADF
         finally:
             await c.close()
 
-    async def test_artifact_copy_failure_removes_tmp_file(self, tmp_path, monkeypatch):
-        c = MessageCache(
-            db_path=str(tmp_path / "artifact_copy_fail.db"),
-            artifact_dir=str(tmp_path / "artifacts"),
-            artifact_min_bytes=1,
-            artifact_max_bytes=10 * 1024,
-        )
-        await c.initialize()
+    async def test_artifact_copy_failure_removes_tmp_file(self, tmp_path):
+        import subprocess
+        import sys
+        from pathlib import Path
+
         source = tmp_path / "source.txt"
-        source.write_text("content", encoding="utf-8")
+        source.write_bytes(b"x" * 8192)
+        script = """
+import asyncio
+import errno
+import resource
+import sys
+from pathlib import Path
+from message_cache import MessageCache
 
-        def fail_copy(*args, **kwargs):
-            raise RuntimeError("copy failed")
-
-        monkeypatch.setattr("message_cache._copy_artifact_block", fail_copy)
+async def main():
+    root, source = map(Path, sys.argv[1:])
+    cache = MessageCache(db_path=str(root / 'cache.db'), artifact_enabled=True,
+                         artifact_dir=str(root / 'artifacts'), artifact_min_bytes=1,
+                         artifact_max_bytes=10240)
+    await cache.initialize()
+    old_limit = resource.getrlimit(resource.RLIMIT_FSIZE)
+    try:
+        resource.setrlimit(resource.RLIMIT_FSIZE, (1024, old_limit[1]))
         try:
-            with pytest.raises(RuntimeError, match="copy failed"):
-                await c.save_full_export_artifact(1, 0, 1, 1, str(source))
+            await cache.save_full_export_artifact(1, 0, 1, 1, str(source))
+        except OSError as exc:
+            assert exc.errno == errno.EFBIG, exc
+        else:
+            raise AssertionError('copy unexpectedly succeeded')
+        assert not list((root / 'artifacts').glob('*.tmp'))
+    finally:
+        resource.setrlimit(resource.RLIMIT_FSIZE, old_limit)
+        await cache.close()
 
-            artifact_root = c._artifact_root()
-            leftovers = list(artifact_root.glob("*.tmp")) if artifact_root.exists() else []
-            assert leftovers == []
-        finally:
-            await c.close()
+asyncio.run(main())
+"""
+        result = subprocess.run(
+            [sys.executable, "-c", script, str(tmp_path), str(source)],
+            cwd=Path(__file__).resolve().parents[1], capture_output=True, text=True, timeout=30,
+        )
+        assert result.returncode == 0, result.stderr
 
     async def test_latest_artifact_metadata_is_dropped_when_file_missing(self, tmp_path):
         c = MessageCache(
@@ -1039,6 +1077,10 @@ class TestExportArtifacts:
         finally:
             await c.close()
 
+
+@pytest.mark.asyncio
+class TestArtifactEviction:
+
     async def test_artifact_lru_eviction_does_not_delete_message_cache(self, tmp_path):
         c = MessageCache(
             db_path=str(tmp_path / "artifact_lru.db"),
@@ -1066,7 +1108,7 @@ class TestExportArtifacts:
             await c.close()
 
     async def test_chat_eviction_drops_metadata_when_artifact_unlink_fails(
-        self, tmp_path, monkeypatch
+        self, tmp_path
     ):
         c = MessageCache(
             db_path=str(tmp_path / "chat_evict_artifact_unlink_fail.db"),
@@ -1078,38 +1120,34 @@ class TestExportArtifacts:
         await c.initialize()
         source = tmp_path / "artifact.txt"
         source.write_text("artifact data", encoding="utf-8")
-        original_unlink = os.unlink
         try:
             await c.store_messages(1, [_make_msg(1, text="message large enough")])
             saved = await c.save_full_export_artifact(1, 0, 1, 1, str(source))
             assert saved is not None
             saved_path, _ = saved
 
-            def fail_saved_path(path):
-                if str(path) == saved_path:
-                    raise OSError("busy")
-                return original_unlink(path)
-
+            os.unlink(saved_path)
+            os.mkdir(saved_path)
             c.max_disk_bytes = 10
-            monkeypatch.setattr(os, "unlink", fail_saved_path)
             assert await c.evict_if_needed() == 1
 
-            assert os.path.exists(saved_path)
+            assert os.path.isdir(saved_path)
             assert await c._artifact_total_bytes() == 0
             assert await c.get_messages(1, 1, 1) == []
             async with c._db.execute("SELECT COUNT(*) FROM export_artifacts") as cur:
                 row = await cur.fetchone()
             assert row[0] == 0
 
-            monkeypatch.setattr(os, "unlink", original_unlink)
+            os.rmdir(saved_path)
+            with open(saved_path, "w", encoding="utf-8") as orphan:
+                orphan.write("orphan artifact")
             assert await c._cleanup_orphan_artifacts() == 1
             assert not os.path.exists(saved_path)
         finally:
-            monkeypatch.setattr(os, "unlink", original_unlink)
             await c.close()
 
     async def test_chat_eviction_keeps_messages_when_db_delete_fails_after_artifact_cleanup(
-        self, tmp_path, monkeypatch
+        self, tmp_path
     ):
         c = MessageCache(
             db_path=str(tmp_path / "chat_evict_db_fail_after_artifact.db"),
@@ -1127,12 +1165,12 @@ class TestExportArtifacts:
             assert saved is not None
             saved_path, _ = saved
 
-            async def fail_message_delete(chat_id, topic_id):
-                raise RuntimeError("message delete failed")
-
+            await c._db.execute(
+                "CREATE TRIGGER protect_messages BEFORE DELETE ON messages "
+                "BEGIN SELECT RAISE(ABORT, 'message delete failed'); END"
+            )
             c.max_disk_bytes = 10
-            monkeypatch.setattr(c, "_delete_chat_cache_rows", fail_message_delete)
-            with pytest.raises(RuntimeError, match="message delete failed"):
+            with pytest.raises(sqlite3.IntegrityError, match="message delete failed"):
                 await c.evict_if_needed()
 
             assert not os.path.exists(saved_path)
@@ -1143,8 +1181,9 @@ class TestExportArtifacts:
         finally:
             await c.close()
 
-    async def test_chat_eviction_drops_artifact_metadata_inside_message_lru(
-        self, tmp_path, monkeypatch
+    @pytest.mark.parametrize("policy", ["ttl", "budget"])
+    async def test_chat_eviction_removes_artifact_in_the_correct_phase(
+        self, tmp_path, policy
     ):
         c = MessageCache(
             db_path=str(tmp_path / "chat_evict_artifact_inside_lru.db"),
@@ -1162,13 +1201,26 @@ class TestExportArtifacts:
             assert saved is not None
             saved_path, _ = saved
 
-            async def skip_artifact_lru(max_bytes=None):
-                return 0
+            if policy == "ttl":
+                await c._db.execute("UPDATE chat_meta SET last_accessed=0")
+                await c._db.commit()
+            else:
+                c.max_disk_bytes = source.stat().st_size + 1
+            assert await c._artifact_total_bytes() == source.stat().st_size
 
-            monkeypatch.setattr(c, "evict_artifacts_if_needed", skip_artifact_lru)
-            c.max_disk_bytes = 10
-
-            assert await c.evict_if_needed() == 1
+            statements = []
+            await c._db.set_trace_callback(statements.append)
+            try:
+                assert await c.evict_if_needed() == 1
+            finally:
+                await c._db.set_trace_callback(None)
+            deletes = [sql for sql in statements if sql.startswith("DELETE FROM export_artifacts")]
+            assert len(deletes) == 1
+            assert (" AND scope=" in deletes[0]) == (policy == "budget")
+            chat_lookup = next(sql for sql in statements if sql.startswith(
+                "SELECT file_path, file_size FROM export_artifacts"
+            ))
+            assert (statements.index(deletes[0]) < statements.index(chat_lookup)) == (policy == "budget")
             assert not os.path.exists(saved_path)
             assert await c._artifact_total_bytes() == 0
             assert await c.get_messages(1, 1, 1) == []
@@ -1179,7 +1231,7 @@ class TestExportArtifacts:
             await c.close()
 
     async def test_artifact_eviction_drops_metadata_when_unlink_fails(
-        self, tmp_path, monkeypatch, caplog
+        self, tmp_path, caplog
     ):
         c = MessageCache(
             db_path=str(tmp_path / "artifact_unlink_retry.db"),
@@ -1190,38 +1242,34 @@ class TestExportArtifacts:
         await c.initialize()
         source = tmp_path / "artifact.txt"
         source.write_text("artifact data", encoding="utf-8")
-        original_unlink = os.unlink
         try:
             saved = await c.save_full_export_artifact(1, 0, 1, 1, str(source))
             assert saved is not None
             saved_path, _ = saved
 
-            def fail_saved_path(path):
-                if str(path) == saved_path:
-                    raise OSError("busy")
-                return original_unlink(path)
-
-            monkeypatch.setattr(os, "unlink", fail_saved_path)
+            os.unlink(saved_path)
+            os.mkdir(saved_path)
             with caplog.at_level("WARNING"):
                 assert await c.evict_artifacts_if_needed(max_bytes=0) == 1
 
-            assert os.path.exists(saved_path)
+            assert os.path.isdir(saved_path)
             assert await c._artifact_total_bytes() == 0
             async with c._db.execute("SELECT COUNT(*) FROM export_artifacts") as cur:
                 row = await cur.fetchone()
             assert row[0] == 0
             assert any("Failed to unlink export artifact" in r.message for r in caplog.records)
 
-            monkeypatch.setattr(os, "unlink", original_unlink)
+            os.rmdir(saved_path)
+            with open(saved_path, "w", encoding="utf-8") as orphan:
+                orphan.write("orphan artifact")
             assert await c._cleanup_orphan_artifacts() == 1
 
             assert not os.path.exists(saved_path)
         finally:
-            monkeypatch.setattr(os, "unlink", original_unlink)
             await c.close()
 
     async def test_artifact_eviction_drops_all_metadata_before_unlinking_files(
-        self, tmp_path, monkeypatch
+        self, tmp_path
     ):
         c = MessageCache(
             db_path=str(tmp_path / "artifact_partial_unlink.db"),
@@ -1235,7 +1283,6 @@ class TestExportArtifacts:
         first.parent.mkdir(parents=True, exist_ok=True)
         first.write_text("first artifact", encoding="utf-8")
         second.write_text("second artifact", encoding="utf-8")
-        original_unlink = os.unlink
         try:
             await c._db.executemany(
                 """
@@ -1252,27 +1299,22 @@ class TestExportArtifacts:
             )
             await c._db.commit()
 
-            def fail_second(path):
-                if str(path) == str(second):
-                    raise OSError("busy")
-                return original_unlink(path)
-
-            monkeypatch.setattr(os, "unlink", fail_second)
+            second.unlink()
+            second.mkdir()
             assert await c.evict_artifacts_if_needed(max_bytes=0) == 2
 
             assert not first.exists()
-            assert second.exists()
+            assert second.is_dir()
             async with c._db.execute(
                 "SELECT scope FROM export_artifacts ORDER BY scope"
             ) as cur:
                 rows = await cur.fetchall()
             assert rows == []
         finally:
-            monkeypatch.setattr(os, "unlink", original_unlink)
             await c.close()
 
     async def test_artifact_eviction_commits_deleted_rows_once(
-        self, tmp_path, monkeypatch
+        self, tmp_path
     ):
         c = MessageCache(
             db_path=str(tmp_path / "artifact_single_commit.db"),
@@ -1288,23 +1330,16 @@ class TestExportArtifacts:
         try:
             assert await c.save_full_export_artifact(1, 0, 1, 1, str(first)) is not None
             assert await c.save_full_export_artifact(2, 0, 1, 1, str(second)) is not None
-            commit_calls = 0
-            original_commit = c._db.commit
-
-            async def count_commit():
-                nonlocal commit_calls
-                commit_calls += 1
-                await original_commit()
-
-            monkeypatch.setattr(c._db, "commit", count_commit)
-
+            statements = []
+            await c._db.set_trace_callback(statements.append)
             assert await c.evict_artifacts_if_needed(max_bytes=0) == 2
-            assert commit_calls == 1
+            await c._db.set_trace_callback(None)
+            assert sum(statement.strip().upper() == "COMMIT" for statement in statements) == 1
         finally:
             await c.close()
 
     async def test_replacing_artifact_commits_new_metadata_when_old_unlink_fails(
-        self, tmp_path, monkeypatch
+        self, tmp_path
     ):
         c = MessageCache(
             db_path=str(tmp_path / "artifact_replace_unlink_fail.db"),
@@ -1317,34 +1352,28 @@ class TestExportArtifacts:
         second = tmp_path / "second.txt"
         first.write_text("first artifact", encoding="utf-8")
         second.write_text("second artifact", encoding="utf-8")
-        original_unlink = os.unlink
         try:
             saved_first = await c.save_full_export_artifact(1, 0, 10, 1, str(first))
             assert saved_first is not None
             old_path, _ = saved_first
 
-            def fail_old_path(path):
-                if str(path) == old_path:
-                    raise OSError("busy")
-                return original_unlink(path)
-
-            monkeypatch.setattr(os, "unlink", fail_old_path)
+            os.unlink(old_path)
+            os.mkdir(old_path)
             saved_second = await c.save_full_export_artifact(1, 0, 11, 1, str(second))
             assert saved_second is not None
 
-            assert os.path.exists(old_path)
+            assert os.path.isdir(old_path)
             assert await c.get_full_export_artifact(1, 0, 11, 1) == saved_second
 
-            monkeypatch.setattr(os, "unlink", original_unlink)
+            os.rmdir(old_path)
+            with open(old_path, "w", encoding="utf-8") as orphan:
+                orphan.write("orphan artifact")
             assert await c._cleanup_orphan_artifacts() == 1
             assert not os.path.exists(old_path)
         finally:
-            monkeypatch.setattr(os, "unlink", original_unlink)
             await c.close()
 
-    async def test_save_artifact_removes_new_file_when_metadata_commit_fails(
-        self, tmp_path, monkeypatch
-    ):
+    async def test_save_artifact_removes_new_file_when_metadata_commit_fails(self, tmp_path):
         c = MessageCache(
             db_path=str(tmp_path / "artifact_save_commit_fail.db"),
             artifact_dir=str(tmp_path / "artifacts"),
@@ -1354,18 +1383,13 @@ class TestExportArtifacts:
         await c.initialize()
         source = tmp_path / "source.txt"
         source.write_text("artifact data", encoding="utf-8")
-        original_execute = c._db.execute
         try:
-            def fail_insert(sql, *args, **kwargs):
-                if "INSERT INTO export_artifacts" in sql:
-                    async def fail():
-                        raise RuntimeError("metadata write failed")
-
-                    return fail()
-                return original_execute(sql, *args, **kwargs)
-
-            monkeypatch.setattr(c._db, "execute", fail_insert)
-            with pytest.raises(RuntimeError, match="metadata write failed"):
+            await c._db.execute(
+                "CREATE TRIGGER fail_artifact BEFORE INSERT ON export_artifacts "
+                "BEGIN SELECT RAISE(ABORT, 'metadata write failed'); END"
+            )
+            await c._db.commit()
+            with pytest.raises(aiosqlite.IntegrityError, match="metadata write failed"):
                 await c.save_full_export_artifact(1, 0, 1, 1, str(source))
 
             artifact_root = c._artifact_root()
@@ -1635,8 +1659,7 @@ class TestEviction:
             await cache.close()
 
     @pytest.mark.asyncio
-    async def test_row_cap_trims_old_rows_and_clips_coverage(self, tmp_path):
-        from unittest.mock import AsyncMock
+    async def test_row_cap_trims_old_rows_and_clips_coverage(self, tmp_path, redis_client):
 
         cache = MessageCache(
             db_path=str(tmp_path / "trim_coverage.db"), max_messages_per_chat=1000,
@@ -1654,9 +1677,9 @@ class TestEviction:
             assert artifact is not None
             cache.max_messages_per_chat = 3
 
-            redis_mock = AsyncMock()
-            redis_mock.get = AsyncMock(return_value="mychat")
-            cache.redis_client = redis_mock
+            await redis_client.set("canonical:123", "mychat")
+            await redis_client.mset({"cache:ranges:123": "[[1,5]]", "cache:ranges:mychat": "[[1,5]]"})
+            cache.redis_client = redis_client
             assert await cache.evict_if_needed() == 1
 
             assert [m.id for m in await cache.get_messages(123, 1, 8)] == [3, 4, 5]
@@ -1677,9 +1700,9 @@ class TestEviction:
 
             assert await cache.get_full_export_artifact(123, 0, 8, 8) == artifact
             assert os.path.exists(artifact[0])
-            redis_mock.delete.assert_awaited_with(
-                "cache:ranges:123", "cache:ranges:mychat",
-            )
+            keys = ("cache:ranges:123", "cache:ranges:mychat")
+            assert redis_client.only_command("DEL") == keys
+            assert await redis_client.exists(*keys) == 0
         finally:
             await cache.close()
 
@@ -1743,7 +1766,9 @@ class TestEviction:
                 new_topic_size = int((await cursor.fetchone())[0])
             # The resulting target fits the newer capped topic, but not both.
             target_bytes = new_topic_size + old_topic_size // 2
-            monkeypatch.setattr(cache, "_effective_cache_target", lambda _size: target_bytes)
+            monkeypatch.setattr("message_cache.settings.EXPORT_MIN_FREE_DISK_MB", 0)
+            cache.max_disk_bytes = (target_bytes * 10 + 8) // 9
+            assert cache._effective_cache_target(old_topic_size + new_topic_size) == target_bytes
 
             assert await cache.evict_if_needed() == 2
             assert await cache.get_cached_ranges(100) == []
@@ -1785,61 +1810,44 @@ class TestEviction:
         assert await cache.count_messages(123, 5, 10) == 6
 
     @pytest.mark.asyncio
-    async def test_evict_retries_on_busy(self, tmp_path):
-        cache = MessageCache(db_path=str(tmp_path / "retry.db"), max_disk_bytes=0)
-        await cache.initialize()
+    @pytest.mark.parametrize("release_on_third", [True, False])
+    async def test_eviction_retries_real_writer_lock(self, cache, caplog, release_on_third):
+        await cache.store_messages(123, [_make_msg(1)])
+        await cache._db.execute("UPDATE chat_meta SET last_accessed=0")
+        await cache._db.commit()
+        await cache._db.execute("PRAGMA busy_timeout=0")
+        writer = sqlite3.connect(cache.db_path, check_same_thread=False)
+        attempts = []
+
+        def trace(sql):
+            if sql.strip().startswith("SELECT COALESCE(SUM(size_bytes), 0) FROM chat_meta"):
+                attempts.append(sql)
+                if release_on_third and len(attempts) == 3:
+                    writer.rollback()
+
         try:
-            call_count = 0
-            raised_errors: list[aiosqlite.OperationalError] = []
-            original = cache._evict_impl
-
-            async def flaky_evict():
-                nonlocal call_count
-                call_count += 1
-                if call_count < 3:
-                    err = aiosqlite.OperationalError("database is locked")
-                    raised_errors.append(err)
-                    raise err
-                return await original()
-
-            with patch.object(cache, "_evict_impl", side_effect=flaky_evict):
+            writer.execute("BEGIN IMMEDIATE")
+            await cache._db.set_trace_callback(trace)
+            with caplog.at_level("WARNING"):
                 result = await cache.evict_if_needed(max_retries=3)
-
-            assert call_count == 3
-            assert len(raised_errors) == 2  # первые 2 попытки упали с busy
-            assert all("locked" in str(e) for e in raised_errors)
-            assert result == 0  # бюджет 0 → таргет 0 → nothing to evict
         finally:
-            await cache.close()
-
-    @pytest.mark.asyncio
-    async def test_evict_gives_up_after_max_retries(self, tmp_path, caplog):
-        cache = MessageCache(db_path=str(tmp_path / "busy.db"), max_disk_bytes=0)
-        await cache.initialize()
-        try:
-            async def always_busy():
-                raise aiosqlite.OperationalError("database is locked")
-
-            with patch.object(cache, "_evict_impl", side_effect=always_busy):
-                with caplog.at_level("WARNING"):
-                    result = await cache.evict_if_needed(max_retries=3)
-
-            assert result == 0
-            assert any("busy" in r.message.lower() for r in caplog.records)
-        finally:
-            await cache.close()
+            await cache._db.set_trace_callback(None)
+            writer.close()
+        assert len(attempts) == 3
+        assert result == int(release_on_third)
+        assert await cache.count_messages(123, 1, 1) == int(not release_on_third)
+        warnings = [r for r in caplog.records if "database busy after 3 retries" in r.message]
+        assert len(warnings) == int(not release_on_third)
 
     @pytest.mark.asyncio
     async def test_evict_reraises_other_errors(self, tmp_path):
         cache = MessageCache(db_path=str(tmp_path / "err.db"), max_disk_bytes=0)
         await cache.initialize()
         try:
-            async def bad_error():
-                raise aiosqlite.OperationalError("no such table: chat_meta")
-
-            with patch.object(cache, "_evict_impl", side_effect=bad_error):
-                with pytest.raises(aiosqlite.OperationalError, match="no such table"):
-                    await cache.evict_if_needed(max_retries=3)
+            await cache._db.execute("DROP TABLE chat_meta")
+            await cache._db.commit()
+            with pytest.raises(aiosqlite.OperationalError, match="no such table: chat_meta"):
+                await cache.evict_if_needed(max_retries=3)
         finally:
             await cache.close()
 
@@ -2083,26 +2091,18 @@ class TestVasyaPetyaKolyaScenario:
 class TestStoreMessagesAtomicity:
 
     @pytest.mark.asyncio
-    async def test_failure_after_insert_rolls_back_messages(
-        self, cache, monkeypatch
-    ):
+    async def test_failure_after_insert_rolls_back_messages(self, cache):
         CHAT = 777
         messages = _make_messages([1, 2, 3])
 
-        original_add_range = cache._add_range
+        await cache._db.execute(
+            "CREATE TRIGGER fail_range BEFORE INSERT ON chat_id_ranges "
+            "BEGIN SELECT RAISE(ABORT, 'range insert failed'); END"
+        )
+        await cache._db.commit()
 
-        async def failing_add_range(chat_id, topic_id, new_min, new_max):
-            # Простая эмуляция сбоя ПОСЛЕ того, как INSERT messages уже выполнен
-            # в рамках ещё НЕ закоммиченной транзакции.
-            raise RuntimeError("simulated crash during _add_range")
-
-        monkeypatch.setattr(cache, "_add_range", failing_add_range)
-
-        with pytest.raises(RuntimeError, match="simulated crash"):
+        with pytest.raises(aiosqlite.IntegrityError, match="range insert failed"):
             await cache.store_messages(CHAT, messages)
-
-        # Восстанавливаем метод, чтобы дальше можно было читать
-        monkeypatch.setattr(cache, "_add_range", original_add_range)
 
         # КЛЮЧЕВОЕ: сообщения НЕ должны остаться в БД — транзакция откатилась.
         retrieved = await cache.get_messages(CHAT, 0, 1_000_000)
@@ -2147,26 +2147,21 @@ class TestStoreMessagesAtomicity:
         assert row[1] > 0   # size_bytes
 
     @pytest.mark.asyncio
-    async def test_rollback_leaves_previously_stored_data_intact(
-        self, cache, monkeypatch
-    ):
+    async def test_rollback_leaves_previously_stored_data_intact(self, cache):
         CHAT = 1111
         # Первый успешный батч
         first = _make_messages([1, 2, 3])
         await cache.store_messages(CHAT, first)
 
-        # Второй батч — падает в _add_range
         second = _make_messages([100, 101, 102])
+        await cache._db.execute(
+            "CREATE TRIGGER fail_range BEFORE INSERT ON chat_id_ranges "
+            "BEGIN SELECT RAISE(ABORT, 'range insert failed'); END"
+        )
+        await cache._db.commit()
 
-        async def failing_add_range(chat_id, topic_id, new_min, new_max):
-            raise RuntimeError("second batch must fail")
-
-        monkeypatch.setattr(cache, "_add_range", failing_add_range)
-
-        with pytest.raises(RuntimeError):
+        with pytest.raises(aiosqlite.IntegrityError, match="range insert failed"):
             await cache.store_messages(CHAT, second)
-
-        monkeypatch.undo()
 
         # Первый батч остался
         retrieved = await cache.get_messages(CHAT, 1, 1_000_000)
@@ -2592,139 +2587,115 @@ class TestPageSizeMigration:
             await second.close()
 
     @pytest.mark.asyncio
-    async def test_publish_cache_ranges_to_redis_on_store(self, tmp_path):
+    async def test_publish_cache_ranges_to_redis_on_store(self, tmp_path, redis_client):
         """T22: после store_messages MessageCache публикует cache:ranges:{chat_id}
         в Redis, чтобы Java ExportJobProducer.isLikelyCached() мог направить
         повторный экспорт в Express queue. Без этого ключа Express ветка мертва."""
-        from unittest.mock import AsyncMock
         c = MessageCache(db_path=str(tmp_path / "ranges_redis.db"))
         await c.initialize()
         try:
-            redis_mock = AsyncMock()
             # canonical lookup → None (нет username), значит один publish — numeric
-            redis_mock.get = AsyncMock(return_value=None)
-            c.redis_client = redis_mock
+            c.redis_client = redis_client
 
             await c.store_messages(424242, _make_messages([10, 11, 12]))
 
-            redis_mock.set.assert_awaited()
-            set_calls = redis_mock.set.call_args_list
-            keys = [call.args[0] for call in set_calls]
-            assert "cache:ranges:424242" in keys
-
-            numeric_call = next(call for call in set_calls if call.args[0] == "cache:ranges:424242")
-            import json as _json
-            ranges = _json.loads(numeric_call.args[1])
-            # [10..12] схлопывается в один диапазон
-            assert ranges == [[10, 12]]
-            # TTL ~ 30 дней
-            assert numeric_call.kwargs.get("ex") == 30 * 86400
+            key = "cache:ranges:424242"
+            assert await redis_client.get(key) == "[[10,12]]"
+            assert redis_client.only_command("SET") == (key, "[[10,12]]", "EX", 30 * 86400)
+            assert 30 * 86400 - 10 <= await redis_client.ttl(key) <= 30 * 86400
         finally:
             await c.close()
 
     @pytest.mark.asyncio
-    async def test_publish_cache_ranges_dual_write_with_username(self, tmp_path):
+    async def test_publish_cache_ranges_dual_write_with_username(self, tmp_path, redis_client):
         """T22 regression: для numeric input юзера обратный canonical маппинг
         `canonical:{numeric}→username` ломает Java lookup — Java получит
         username и будет искать cache:ranges:{username}. Поэтому publish
         дублируется под username, если он известен в Redis."""
-        from unittest.mock import AsyncMock
         c = MessageCache(db_path=str(tmp_path / "ranges_dual.db"))
         await c.initialize()
         try:
-            redis_mock = AsyncMock()
-            redis_mock.get = AsyncMock(return_value="mychat")  # canonical:numeric → username
-            c.redis_client = redis_mock
+            await redis_client.set("canonical:-100123", "mychat")
+            c.redis_client = redis_client
 
             await c.store_messages(-100123, _make_messages([1, 2, 3]))
 
-            set_calls = redis_mock.set.call_args_list
-            keys = [call.args[0] for call in set_calls]
+            keys = await redis_client.keys("cache:ranges:*")
             assert "cache:ranges:-100123" in keys
             assert "cache:ranges:mychat" in keys
             # canonical lookup был сделан
-            redis_mock.get.assert_awaited_with("canonical:-100123")
+            assert redis_client.only_command("GET") == ("canonical:-100123",)
+            assert await redis_client.mget(keys) == ["[[1,3]]", "[[1,3]]"]
         finally:
             await c.close()
 
     @pytest.mark.asyncio
-    async def test_publish_cache_ranges_skipped_for_topic(self, tmp_path):
+    async def test_publish_cache_ranges_skipped_for_topic(self, tmp_path, redis_client):
         """T22: Java логика isLikelyCached без topic-awareness — Express ветка
         для топиков нерелевантна. Публикация ограничена topic_id=0."""
-        from unittest.mock import AsyncMock
         c = MessageCache(db_path=str(tmp_path / "ranges_topic.db"))
         await c.initialize()
         try:
-            redis_mock = AsyncMock()
-            c.redis_client = redis_mock
+            c.redis_client = redis_client
             await c.store_messages(100, _make_messages([1, 2]), topic_id=42)
-            redis_mock.set.assert_not_called()
+            assert await redis_client.dbsize() == 0
+            assert not any(cmd[0] == "SET" for cmd in redis_client.commands)
         finally:
             await c.close()
 
     @pytest.mark.asyncio
-    async def test_publish_cache_ranges_merges_after_second_store(self, tmp_path):
+    async def test_publish_cache_ranges_merges_after_second_store(self, tmp_path, redis_client):
         """T22 regression: после двух store с непересекающимися интервалами в Redis
         ложится JSON с обоими диапазонами. Без этого Java увидит ranges от первого
         store и считает кэшем только его, недо-роутит express в реальности с двух."""
-        from unittest.mock import AsyncMock
         c = MessageCache(db_path=str(tmp_path / "ranges_merge.db"))
         await c.initialize()
         try:
-            redis_mock = AsyncMock()
-            redis_mock.get = AsyncMock(return_value=None)
-            c.redis_client = redis_mock
+            c.redis_client = redis_client
 
             await c.store_messages(700, _make_messages([1, 2, 3]))
             await c.store_messages(700, _make_messages([100, 101]))
 
             # Последний set должен содержать ОБА диапазона
-            last_call = redis_mock.set.call_args_list[-1]
-            assert last_call.args[0] == "cache:ranges:700"
             import json as _json
-            ranges = _json.loads(last_call.args[1])
+            ranges = _json.loads(await redis_client.get("cache:ranges:700"))
             assert [1, 3] in ranges
             assert [100, 101] in ranges
         finally:
             await c.close()
 
     @pytest.mark.asyncio
-    async def test_publish_cache_ranges_username_with_special_chars(self, tmp_path):
+    async def test_publish_cache_ranges_username_with_special_chars(self, tmp_path, redis_client):
         """T22 regression: username может содержать точки/дефисы (Telegram редко,
         но возможно через канонические переадресации). Не должно ронять publish."""
-        from unittest.mock import AsyncMock
         c = MessageCache(db_path=str(tmp_path / "ranges_unicode.db"))
         await c.initialize()
         try:
-            redis_mock = AsyncMock()
-            redis_mock.get = AsyncMock(return_value="my-chat.name")
-            c.redis_client = redis_mock
+            await redis_client.set("canonical:-100999", "my-chat.name")
+            c.redis_client = redis_client
             await c.store_messages(-100999, _make_messages([1]))
-            keys = [call.args[0] for call in redis_mock.set.call_args_list]
+            keys = await redis_client.keys("cache:ranges:*")
             assert "cache:ranges:-100999" in keys
             assert "cache:ranges:my-chat.name" in keys
         finally:
             await c.close()
 
     @pytest.mark.asyncio
-    async def test_evict_invalidates_cache_ranges_in_redis(self, tmp_path):
+    async def test_evict_invalidates_cache_ranges_in_redis(self, tmp_path, redis_client):
         """Eviction must remove Redis cache:ranges hints used for express routing."""
-        from unittest.mock import AsyncMock
         c = MessageCache(db_path=str(tmp_path / "ranges_evict.db"))
         await c.initialize()
         try:
-            redis_mock = AsyncMock()
-            redis_mock.get = AsyncMock(return_value="mychat")
-            c.redis_client = redis_mock
+            await redis_client.set("canonical:-100123", "mychat")
+            c.redis_client = redis_client
 
             await c.store_messages(-100123, _make_messages([1, 2, 3]))
             c.max_disk_bytes = 1
 
             assert await c.evict_if_needed() == 1
-            redis_mock.delete.assert_awaited_with(
-                "cache:ranges:-100123",
-                "cache:ranges:mychat",
-            )
+            keys = ("cache:ranges:-100123", "cache:ranges:mychat")
+            assert redis_client.only_command("DEL") == keys
+            assert await redis_client.exists(*keys) == 0
         finally:
             await c.close()
 
@@ -2738,36 +2709,34 @@ class TestPageSizeMigration:
             await c.close()
 
     @pytest.mark.asyncio
-    async def test_evict_cache_range_invalidation_swallows_redis_errors(self, tmp_path):
-        from unittest.mock import AsyncMock
+    async def test_evict_cache_range_invalidation_swallows_redis_errors(self, tmp_path, redis_client):
         c = MessageCache(db_path=str(tmp_path / "ranges_redis_error.db"))
         await c.initialize()
         try:
-            redis_mock = AsyncMock()
-            redis_mock.get = AsyncMock(side_effect=ConnectionError("Redis down"))
-            redis_mock.delete = AsyncMock(side_effect=ConnectionError("Redis down"))
-            c.redis_client = redis_mock
+            await redis_client.aclose()
+            redis_client.socket_path.unlink()
+            c.redis_client = redis_client
 
             await c._invalidate_cache_ranges_in_redis(-100123)
 
-            redis_mock.delete.assert_awaited_once_with("cache:ranges:-100123")
+            assert redis_client.only_command("DEL") == ("cache:ranges:-100123",)
         finally:
             await c.close()
 
     @pytest.mark.asyncio
-    async def test_publish_cache_ranges_swallows_redis_errors(self, tmp_path):
+    async def test_publish_cache_ranges_swallows_redis_errors(self, tmp_path, redis_client):
         """T22: Redis down не должен ронять ingestion — SQLite уже зафиксирован."""
-        from unittest.mock import AsyncMock
         c = MessageCache(db_path=str(tmp_path / "ranges_err.db"))
         await c.initialize()
         try:
-            redis_mock = AsyncMock()
-            redis_mock.set = AsyncMock(side_effect=ConnectionError("Redis down"))
-            redis_mock.get = AsyncMock(side_effect=ConnectionError("Redis down"))
-            c.redis_client = redis_mock
+            await redis_client.aclose()
+            redis_client.socket_path.unlink()
+            c.redis_client = redis_client
             # Не должно бросать — best-effort publish
             stored = await c.store_messages(999, _make_messages([1, 2, 3]))
             assert stored == 3
+            assert await c.get_cached_ranges(999) == [[1, 3]]
+            assert redis_client.only_command("SET")[0] == "cache:ranges:999"
         finally:
             await c.close()
 
@@ -2785,10 +2754,11 @@ class TestPageSizeMigration:
         await first.store_messages(1, _make_messages(list(range(1, 11))))
         await first.close()
 
-        # Mock disk_usage чтобы вернуть очень мало free
-        from collections import namedtuple
-        Usage = namedtuple("Usage", ["total", "used", "free"])
-        monkeypatch.setattr(shutil, "disk_usage", lambda _: Usage(0, 0, 1024))
+        # A sparse extension changes the real file size without consuming free space.
+        free_bytes = shutil.disk_usage(tmp_path).free
+        os.truncate(db_path, free_bytes)
+        assert os.path.getsize(db_path) == free_bytes
+        assert os.stat(db_path).st_blocks * 512 < free_bytes
 
         monkeypatch.setattr(settings, "CACHE_VACUUM_PAGE_SIZE_ON_START", True)
         monkeypatch.setattr(settings, "CACHE_TARGET_PAGE_SIZE", 8192)
@@ -2841,15 +2811,32 @@ async def test_exact_cache_window_is_inclusive_and_supports_open_edges(cache):
     ) == 2
 
 
-def test_cache_budget_keeps_space_for_exports(monkeypatch, tmp_path):
-    import shutil
+@pytest.mark.parametrize("logical,free,reserve,expected", [
+    (64, 12, 32, 44),
+    (64, 31, 32, 63),
+    (64, 32, 32, 64),
+    (64, 0, 80, 0),
+    (64, 480, 32, 256),
+])
+def test_cache_budget_keeps_space_for_exports(logical, free, reserve, expected):
+    from message_cache import _cache_target_bytes
 
-    cache = MessageCache(str(tmp_path / "cache.db"), max_disk_bytes=2**30)
-    monkeypatch.setattr("message_cache.settings.EXPORT_MIN_FREE_DISK_MB", 32)
-    monkeypatch.setattr(shutil, "disk_usage", lambda _: shutil._ntuple_diskusage(
-        512 * 2**20, 500 * 2**20, 12 * 2**20
-    ))
-    assert cache._effective_cache_target(64 * 2**20) == 44 * 2**20
+    unit = 1024 * 1024
+    assert _cache_target_bytes(400 * unit, logical * unit, 512 * unit,
+                               free * unit, reserve * unit) == expected * unit
+
+
+def test_cache_budget_respects_configured_limit_and_real_filesystem(tmp_path):
+    import shutil
+    from tests.worker_settings import worker_settings
+
+    unit = 1024 * 1024
+    capacity = shutil.disk_usage(tmp_path).total // unit
+    cache = MessageCache(str(tmp_path / "cache.db"), max_disk_bytes=10 * unit)
+    with worker_settings(EXPORT_MIN_FREE_DISK_MB=0):
+        assert cache._effective_cache_target(10 * unit) == 9 * unit
+    with worker_settings(EXPORT_MIN_FREE_DISK_MB=capacity + 11):
+        assert cache._effective_cache_target(10 * unit) == 0
 
 
 def test_legacy_rebuild_keeps_rows_and_a_recoverable_backup(tmp_path):
@@ -2926,20 +2913,21 @@ def test_legacy_rebuild_checks_disk_budget_before_making_a_backup(tmp_path, monk
     assert not backup.exists()
 
 
-def test_legacy_cache_command_reports_rebuild_and_noop(tmp_path, monkeypatch, capsys):
+def test_legacy_cache_command_reports_rebuild_and_noop(tmp_path):
     import sqlite3
+    import subprocess
     import sys
-    import compact_legacy_cache as maintenance
+    from pathlib import Path
 
     db = tmp_path / "cache.db"
     backup = tmp_path / "backup.db"
     with sqlite3.connect(db) as conn:
         conn.executescript("CREATE TABLE messages(body); CREATE TABLE chat_meta(id); CREATE TABLE chat_id_ranges(id);")
-    monkeypatch.setattr(sys, "argv", ["compact_legacy_cache.py", str(db), str(backup)])
-    maintenance.main()
-    assert "backup retained" in capsys.readouterr().out
-    maintenance.main()
-    assert "Already incremental" in capsys.readouterr().out
+    command = [sys.executable, str(Path(__file__).resolve().parents[1] / "compact_legacy_cache.py"), str(db), str(backup)]
+    first = subprocess.run(command, check=True, capture_output=True, text=True)
+    assert "backup retained" in first.stdout
+    second = subprocess.run(command, check=True, capture_output=True, text=True)
+    assert "Already incremental" in second.stdout
 
 
 def test_legacy_rebuild_removes_an_incomplete_backup_and_leaves_original(tmp_path, monkeypatch):
@@ -3023,8 +3011,9 @@ async def test_cache_hit_persists_last_access_and_releases_writer_without_anothe
 
 
 @pytest.mark.parametrize("unavailable", [True, False])
-async def test_artifact_copy_failure_preserves_existing_snapshot(cache, tmp_path, unavailable):
-    from types import SimpleNamespace
+async def test_artifact_copy_failure_preserves_existing_snapshot(cache, tmp_path, unavailable, monkeypatch, caplog):
+    import shutil
+    from config import settings
     from pathlib import Path
 
     cache.artifact_enabled = True
@@ -3034,12 +3023,25 @@ async def test_artifact_copy_failure_preserves_existing_snapshot(cache, tmp_path
     source.write_text("original")
     saved, size = await cache.save_full_export_artifact(100, 0, 1, 1, str(source))
     source.write_text("replacement")
-    with patch("message_cache.shutil.disk_usage") as usage:
-        if unavailable:
-            usage.side_effect = OSError("filesystem unavailable")
-        else:
-            usage.return_value = SimpleNamespace(free=0)
-        assert await cache.save_full_export_artifact(100, 0, 2, 2, str(source)) is None
+    if unavailable:
+        # Lose the directory between mkdir and statvfs. Keep the original for inspection.
+        mkdir = Path.mkdir
+        root = Path(cache.artifact_dir).resolve()
+        moved = tmp_path / "offline"
+
+        def detach_after_mkdir(path, *args, **kwargs):
+            mkdir(path, *args, **kwargs)
+            if path == root:
+                root.rename(moved)
+
+        monkeypatch.setattr(Path, "mkdir", detach_after_mkdir)
+    else:
+        reserve = shutil.disk_usage(tmp_path).free // (1024 * 1024) + 1024
+        monkeypatch.setattr(settings, "EXPORT_MIN_FREE_DISK_MB", reserve)
+    assert await cache.save_full_export_artifact(100, 0, 2, 2, str(source)) is None
+    if unavailable:
+        assert "cannot check free space" in caplog.text
+        moved.rename(root)
     assert Path(saved).read_text() == "original"
     assert size == 8
     assert source.read_text() == "replacement"
@@ -3128,53 +3130,50 @@ async def test_concurrent_artifact_saves_and_eviction_keep_protected_paths(tmp_p
         await c.close()
 
 @pytest.mark.asyncio
-async def test_cross_chat_writer_failure_cannot_rollback_other_chat(cache, monkeypatch):
-    entered, resume = asyncio.Event(), asyncio.Event()
-    original = cache._add_range
-    async def injected(chat_id, *args):
-        if chat_id == 1:
-            entered.set()
-            await resume.wait()
-        if chat_id == 2:
-            raise RuntimeError("injected")
-        return await original(chat_id, *args)
-    monkeypatch.setattr(cache, "_add_range", injected)
-    first = asyncio.create_task(cache.store_messages(1, _make_messages([1])))
-    await entered.wait()
-    second = asyncio.create_task(cache.store_messages(2, _make_messages([1])))
-    await asyncio.sleep(0.05)
-    was_blocked = not second.done()
-    resume.set()
-    assert await first == 1
-    with pytest.raises(RuntimeError, match="injected"):
-        await second
-    assert was_blocked
+async def test_cross_chat_writer_failure_cannot_rollback_other_chat(cache):
+    async with cache._db.execute(
+        "CREATE TRIGGER fail_chat_two BEFORE INSERT ON chat_id_ranges "
+        "WHEN NEW.chat_id = 2 BEGIN SELECT RAISE(ABORT, 'range rejected'); END"
+    ):
+        pass
+    await cache._db.commit()
+    with sqlite3.connect(cache.db_path) as blocker:
+        blocker.execute("BEGIN IMMEDIATE")
+        first = asyncio.create_task(cache.store_messages(1, _make_messages([1])))
+        async with asyncio.timeout(3):
+            while not cache._write_lock.locked():
+                await asyncio.sleep(0.01)
+        second = asyncio.create_task(cache.store_messages(2, _make_messages([1])))
+        await asyncio.sleep(0.05)
+        assert not first.done() and not second.done()
+        blocker.rollback()
+        assert await first == 1
+        with pytest.raises(sqlite3.IntegrityError, match="range rejected"):
+            await second
     assert await cache.count_messages(1, 0, 10) == 1
     assert await cache.count_messages(2, 0, 10) == 0
 
 @pytest.mark.asyncio
-async def test_cancelled_writer_rolls_back_before_next_writer(cache, monkeypatch):
-    entered = asyncio.Event()
-    original = cache._add_range
-    async def injected(chat_id, *args):
-        if chat_id == 1:
-            entered.set()
-            await asyncio.Event().wait()
-        return await original(chat_id, *args)
-    monkeypatch.setattr(cache, "_add_range", injected)
-    first = asyncio.create_task(cache.store_messages(1, _make_messages([1])))
-    await entered.wait()
-    second = asyncio.create_task(cache.store_messages(2, _make_messages([1])))
-    await asyncio.sleep(0.05)
-    first.cancel()
-    with pytest.raises(asyncio.CancelledError):
-        await first
-    assert await second == 1
+async def test_cancelled_writer_rolls_back_before_next_writer(cache):
+    with sqlite3.connect(cache.db_path) as blocker:
+        blocker.execute("BEGIN IMMEDIATE")
+        first = asyncio.create_task(cache.store_messages(1, _make_messages([1])))
+        async with asyncio.timeout(3):
+            while not cache._write_lock.locked():
+                await asyncio.sleep(0.01)
+        second = asyncio.create_task(cache.store_messages(2, _make_messages([1])))
+        await asyncio.sleep(0.05)
+        assert not first.done() and not second.done()
+        first.cancel()
+        blocker.rollback()
+        with pytest.raises(asyncio.CancelledError):
+            await first
+        assert await second == 1
     assert await cache.count_messages(1, 0, 10) == 0
     assert await cache.count_messages(2, 0, 10) == 1
 
 @pytest.mark.asyncio
-async def test_cancelled_artifact_save_waiting_for_eviction_removes_new_copy(tmp_path, monkeypatch):
+async def test_cancelled_artifact_save_waiting_for_eviction_removes_new_copy(tmp_path):
     c = MessageCache(db_path=str(tmp_path / "cache.db"), artifact_enabled=True,
                      artifact_dir=str(tmp_path / "artifacts"), artifact_min_bytes=1,
                      artifact_max_bytes=1024 * 1024)
@@ -3184,15 +3183,11 @@ async def test_cancelled_artifact_save_waiting_for_eviction_removes_new_copy(tmp
     try:
         initial = await c.save_full_export_artifact(1, 0, 1, 1, str(source))
         async with c._eviction_lock:
-            waiting, original_acquire = asyncio.Event(), c._eviction_lock.acquire
-
-            async def observe_wait():
-                waiting.set()
-                return await original_acquire()
-
-            monkeypatch.setattr(c._eviction_lock, "acquire", observe_wait)
             task = asyncio.create_task(c.save_full_export_artifact(1, 0, 2, 2, str(source)))
-            await asyncio.wait_for(waiting.wait(), 3)
+            async with asyncio.timeout(3):
+                while not c._eviction_lock._waiters:
+                    await asyncio.sleep(0.01)
+            assert not task.done()
             task.cancel()
             with pytest.raises(asyncio.CancelledError):
                 await task
@@ -3248,24 +3243,32 @@ async def test_cancelled_artifact_commit_keeps_only_referenced_files(tmp_path, m
 
 
 @pytest.mark.asyncio
-async def test_failed_artifact_commit_preserves_previous_file(tmp_path, monkeypatch):
+async def test_failed_artifact_commit_preserves_previous_file(tmp_path):
     c = MessageCache(db_path=str(tmp_path / "cache.db"), artifact_enabled=True,
                      artifact_dir=str(tmp_path / "artifacts"), artifact_min_bytes=1,
                      artifact_max_bytes=1024 * 1024)
     await c.initialize()
     source = tmp_path / "source.txt"
     source.write_text("data", encoding="utf-8")
-    commit = c._db.commit
-
-    async def failing_commit():
-        raise RuntimeError("commit failed")
-
     try:
         initial = await c.save_full_export_artifact(1, 0, 1, 1, str(source))
-        monkeypatch.setattr(c._db, "commit", failing_commit)
-        with pytest.raises(RuntimeError, match="commit failed"):
+        await c._db.execute("PRAGMA foreign_keys=ON")
+        await c._db.execute("CREATE TABLE commit_parent (id INTEGER PRIMARY KEY)")
+        await c._db.execute("""
+            CREATE TABLE commit_child (
+                parent_id INTEGER REFERENCES commit_parent(id)
+                DEFERRABLE INITIALLY DEFERRED
+            )
+        """)
+        await c._db.execute("""
+            CREATE TRIGGER fail_artifact_commit BEFORE INSERT ON export_artifacts
+            BEGIN
+                INSERT INTO commit_child(parent_id) VALUES (1);
+            END
+        """)
+        await c._db.commit()
+        with pytest.raises(aiosqlite.IntegrityError, match="FOREIGN KEY constraint failed"):
             await c.save_full_export_artifact(1, 0, 2, 2, str(source))
-        monkeypatch.setattr(c._db, "commit", commit)
         assert await c.get_full_export_artifact(1, 0, 1, 1) == initial
         assert set(map(str, c._artifact_root().glob("*.txt"))) == {initial[0]}
     finally:

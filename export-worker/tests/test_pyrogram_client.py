@@ -1,5 +1,6 @@
 
 import pytest
+import redis.asyncio as redis
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 from datetime import datetime, timezone
@@ -7,9 +8,11 @@ from pyrogram.errors import (
     Unauthorized, BadRequest, PeerIdInvalid, FloodWait,
     UserDeactivated, AuthKeyUnregistered, SessionExpired, SessionRevoked,
 )
+from pyrogram.types import Message
 
 from pyrogram_client import TelegramClient
 from models import ExportedMessage
+from .redis_fixture import redis_client
 
 class TestTelegramClientConnection:
 
@@ -115,15 +118,17 @@ class TestTelegramClientConnection:
         mock_pyrogram.stop.assert_called_once()
 
     @pytest.mark.asyncio
-    async def test_disconnect_not_connected(self):
+    async def test_disconnect_not_connected(self, caplog):
         client = TelegramClient()
-        client.is_connected = False
-        mock_pyrogram = AsyncMock()
-        client.client = mock_pyrogram
+        assert client.is_connected is False
+        assert client.client.is_connected is None
 
-        await client.disconnect()
+        with caplog.at_level("ERROR", logger="pyrogram_client"):
+            await client.disconnect()
 
-        mock_pyrogram.stop.assert_not_called()
+        assert client.is_connected is False
+        assert client.client.is_connected is None
+        assert not caplog.records
 
 class TestTelegramClientVerifyAccess:
 
@@ -267,7 +272,7 @@ class TestTelegramClientVerifyAccess:
         async def _empty_dialog_gen(*args, **kwargs):
             dialog_kwargs.update(kwargs)
             return
-            yield  # noqa: make it an async generator
+            yield  # make it an async generator
         mock_pyrogram.get_dialogs = _empty_dialog_gen
         mock_pyrogram.invoke = AsyncMock(return_value=MagicMock())
         client.client = mock_pyrogram
@@ -311,7 +316,7 @@ class TestTelegramClientVerifyAccess:
 
         async def _empty_dialog_gen(*args, **kwargs):
             return
-            yield  # noqa: make it an async generator
+            yield  # make it an async generator
 
         mock_pyrogram.get_dialogs = _empty_dialog_gen
         mock_pyrogram.invoke = AsyncMock(return_value=MagicMock())
@@ -384,19 +389,24 @@ class TestTelegramClientVerifyAccess:
 class TestTelegramClientHistoryExport:
 
     def _make_msg(self, msg_id: int, text: str = ""):
-        return MagicMock(
+        return Message(
             id=msg_id,
             text=text or f"Message {msg_id}",
             date=datetime(2025, 1, 1, 0, 0, msg_id % 60),
-            from_user=None,
-            entities=None,
-            media=None,
-            forward_from=None,
-            forward_sender_name=None,
-            forward_date=None,
-            edit_date=None,
-            reply_to_message_id=None,
         )
+
+    @pytest.mark.asyncio
+    async def test_real_history_batch_converts_messages_in_order(self):
+        client = TelegramClient()
+        messages = [self._make_msg(3, "third"), self._make_msg(2, "second")]
+        budget = [0]
+
+        outcomes = await client._convert_history_batch_with_refetch(123, messages, budget, None)
+
+        assert [(message.id, message.text, error) for message, error in outcomes] == [
+            (3, "third", None), (2, "second", None),
+        ]
+        assert budget == [0]
 
     @pytest.mark.asyncio
     async def test_get_chat_history_success(self):
@@ -3277,17 +3287,12 @@ async def test_history_conversion_recovery_keeps_integrity_and_flood_semantics(o
 
 class TestNumericDialogBudget:
     @staticmethod
-    def worker():
-        from fakeredis import FakeRedis
+    def worker(redis_client):
         from pyrogram.errors import PeerIdInvalid
 
         worker = TelegramClient()
         worker.is_connected = True
-        redis_fixture = FakeRedis()
-        worker.redis_client = AsyncMock()
-        for operation in ("get", "set", "keys", "ttl"):
-            getattr(worker.redis_client, operation).side_effect = getattr(redis_fixture, operation)
-        worker.redis_client.aclose.side_effect = redis_fixture.close
+        worker.redis_client = redis.Redis(unix_socket_path=str(redis_client.socket_path))
         worker.client = MagicMock()
         worker.client.get_chat = AsyncMock(side_effect=PeerIdInvalid("fixture"))
 
@@ -3300,8 +3305,8 @@ class TestNumericDialogBudget:
         return worker
 
     @pytest.mark.asyncio
-    async def test_only_final_miss_is_cached_and_scoped_to_session(self, monkeypatch):
-        worker = self.worker()
+    async def test_only_final_miss_is_cached_and_scoped_to_session(self, monkeypatch, redis_client):
+        worker = self.worker(redis_client)
         monkeypatch.setattr("pyrogram_client.settings.TELEGRAM_SESSION_STRING", "fixture-session")
         try:
             for _ in range(5):
@@ -3318,8 +3323,8 @@ class TestNumericDialogBudget:
             await worker.redis_client.aclose()
 
     @pytest.mark.asyncio
-    async def test_scan_budget_does_not_label_unknown_peer_as_inaccessible(self, monkeypatch):
-        worker = self.worker()
+    async def test_scan_budget_does_not_label_unknown_peer_as_inaccessible(self, monkeypatch, redis_client):
+        worker = self.worker(redis_client)
         now = [1000.0]
         monkeypatch.setattr("pyrogram_client.time.monotonic", lambda: now[0])
         monkeypatch.setattr("pyrogram_client.settings.TELEGRAM_SESSION_STRING", "fixture-session")
@@ -3335,8 +3340,8 @@ class TestNumericDialogBudget:
             await worker.redis_client.aclose()
 
     @pytest.mark.asyncio
-    async def test_dialog_transport_failure_is_not_cached(self, monkeypatch):
-        worker = self.worker()
+    async def test_dialog_transport_failure_is_not_cached(self, monkeypatch, redis_client):
+        worker = self.worker(redis_client)
         monkeypatch.setattr("pyrogram_client.settings.TELEGRAM_SESSION_STRING", "fixture-session")
         try:
             worker.client.get_chat.side_effect = TimeoutError()

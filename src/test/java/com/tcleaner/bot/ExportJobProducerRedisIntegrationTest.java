@@ -11,11 +11,10 @@ import com.tcleaner.dashboard.service.ingestion.BotUserUpserter;
 import com.tcleaner.dashboard.service.ingestion.ExportEventIngestionService;
 import com.tcleaner.dashboard.events.StatsStreamPublisher;
 import org.junit.jupiter.api.AfterEach;
-import org.junit.jupiter.api.Assumptions;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
 import org.springframework.beans.factory.ObjectProvider;
-import org.springframework.context.MessageSource;
 import org.springframework.data.redis.connection.RedisStandaloneConfiguration;
 import org.springframework.data.redis.connection.stream.Consumer;
 import org.springframework.data.redis.connection.stream.MapRecord;
@@ -28,10 +27,14 @@ import org.springframework.data.domain.Range;
 import org.springframework.data.redis.core.StringRedisTemplate;
 import org.springframework.data.redis.core.RedisCallback;
 import org.springframework.data.redis.core.script.RedisScript;
+import java.nio.charset.StandardCharsets;
+import io.lettuce.core.ClientOptions;
+import org.springframework.data.redis.connection.lettuce.LettuceClientConfiguration;
 import org.springframework.scheduling.TaskScheduler;
 import org.springframework.test.util.ReflectionTestUtils;
 
 import java.time.Duration;
+import java.nio.file.Path;
 import java.util.Properties;
 import java.util.ArrayList;
 import java.util.LinkedHashSet;
@@ -42,89 +45,7 @@ import java.util.UUID;
 import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.assertj.core.api.Assertions.assertThat;
-import static org.mockito.ArgumentMatchers.any;
-import static org.mockito.Mockito.mock;
-import static org.mockito.Mockito.times;
-import static org.mockito.Mockito.verify;
-import static org.mockito.Mockito.verifyNoInteractions;
-import static org.mockito.Mockito.when;
-
-class ExportJobProducerRedisIntegrationTest {
-
-    private LettuceConnectionFactory factory;
-    private StringRedisTemplate redis;
-    private ExportJobProducer producer;
-    private String namespace;
-    private String queueName;
-    private String statsStreamKey;
-    private String originalMaxmemory;
-    private final Set<String> memoryFixtureKeys = new LinkedHashSet<>();
-    private long userId;
-    private final Set<String> taskIds = new LinkedHashSet<>();
-
-    @BeforeEach
-    void setUp() {
-        String redisHost = System.getenv("TEC_TEST_REDIS_HOST");
-        String redisPort = System.getenv("TEC_TEST_REDIS_PORT");
-        Assumptions.assumeTrue(redisHost != null && !redisHost.isBlank()
-                        && redisPort != null && !redisPort.isBlank(),
-                "Set TEC_TEST_REDIS_HOST and TEC_TEST_REDIS_PORT to opt in to a dedicated test Redis");
-
-        namespace = UUID.randomUUID().toString().replace("-", "");
-        queueName = "tec_test_export_" + namespace;
-        statsStreamKey = "tec_test:stats:" + namespace;
-        userId = Long.parseUnsignedLong(namespace.substring(0, 15), 16);
-        RedisStandaloneConfiguration redisConfiguration = new RedisStandaloneConfiguration(
-                redisHost, Integer.parseInt(redisPort));
-        factory = new LettuceConnectionFactory(redisConfiguration);
-        factory.afterPropertiesSet();
-        redis = new StringRedisTemplate(factory);
-        redis.afterPropertiesSet();
-        producer = producer(redis, queueName, statsStreamKey);
-    }
-
-    @AfterEach
-    void tearDown() {
-        if (redis != null) {
-            if (!memoryFixtureKeys.isEmpty()) {
-                redis.delete(memoryFixtureKeys);
-            }
-            if (originalMaxmemory != null) {
-                setRedisConfig("maxmemory", originalMaxmemory);
-            }
-            taskIds.forEach(taskId -> redis.opsForSet().remove("staging:jobs", taskId));
-            List<String> ownedKeys = new ArrayList<>();
-            for (String taskId : taskIds) {
-                ownedKeys.add("job_json:" + taskId);
-                ownedKeys.add("subscription:accepted:" + taskId);
-                ownedKeys.add("job_queue:" + taskId);
-                ownedKeys.add("queue_msg:" + taskId);
-                ownedKeys.add("queue_msg_ref_state:" + taskId);
-                ownedKeys.add("job:processing:" + taskId);
-                ownedKeys.add("job:completed:" + taskId);
-                ownedKeys.add("job:failed:" + taskId);
-                ownedKeys.add("job:sending:" + taskId);
-                ownedKeys.add("job:delivery-started:" + taskId);
-                ownedKeys.add("recovery:review:blocked:" + taskId);
-                ownedKeys.add("cancel_export:" + taskId);
-                ownedKeys.add("job:cancelled_event:" + taskId);
-                ownedKeys.add("staging:meta:" + taskId);
-            }
-            ownedKeys.add("job:completed:memory_reserve:" + namespace);
-            ownedKeys.add("job:cancelled_event:memory_reserve:" + namespace);
-            ownedKeys.add("active_export:" + userId);
-            ownedKeys.add(queueName);
-            ownedKeys.add(queueName + "_express");
-            ownedKeys.add(queueName + "_processing");
-            ownedKeys.add(queueName + "_subscription");
-            ownedKeys.add(queueName + "_subscription_processing");
-            ownedKeys.add(statsStreamKey);
-            redis.delete(ownedKeys);
-        }
-        if (factory != null) {
-            factory.destroy();
-        }
-    }
+class ExportJobProducerRedisIntegrationTest extends ExportJobProducerRedisFixture {
 
     @Test
     void acceptsInteractiveAndScheduledJobsWithoutRunningWorker() throws Exception {
@@ -206,6 +127,11 @@ class ExportJobProducerRedisIntegrationTest {
 
     @Test
     void enqueueRejectsHighMemoryPressureAndLeavesRoomForActiveTerminalWrites() {
+        RedisScript<?> script = (RedisScript<?>) ReflectionTestUtils.getField(ExportJobProducer.class, "ENQUEUE_INTERACTIVE");
+        assertThat(script).isNotNull();
+        String lua = script.getScriptAsString();
+        assertThat(lua).contains("INFO', 'memory", "16777216", "0.20", "payload_bytes * 2");
+        assertThat(lua.indexOf("if not has_memory_headroom")).isLessThan(lua.indexOf("redis.pcall('SET'"));
         originalMaxmemory = getRedisConfig("maxmemory");
         setRedisConfig("maxmemory", Long.toString(64L * 1024 * 1024));
         // A single large SET temporarily counts both the Redis input buffer
@@ -246,345 +172,339 @@ class ExportJobProducerRedisIntegrationTest {
         assertThat(redis.opsForStream().size(statsStreamKey)).isEqualTo(1L);
     }
 
-    private long usedRedisMemory() {
-        Properties memory = redis.execute((RedisCallback<Properties>) connection ->
-                connection.serverCommands().info("memory"));
-        assertThat(memory).isNotNull();
-        return Long.parseLong(memory.getProperty("used_memory"));
-    }
-
-    private String getRedisConfig(String key) {
-        Properties config = redis.execute((RedisCallback<Properties>) connection ->
-                connection.serverCommands().getConfig(key));
-        assertThat(config).isNotNull();
-        return config.getProperty(key);
-    }
-
-    private void setRedisConfig(String key, String value) {
-        redis.execute((RedisCallback<Void>) connection -> {
-            connection.serverCommands().setConfig(key, value);
-            return null;
-        });
+    @Test
+    void rejectsDuplicateExportWithoutReplacingTheFirstReservation() {
+        String first = producer.enqueue(userId, userId, 123456789L);
+        taskIds.add(first);
+        assertThat(first).startsWith("export_");
+        org.assertj.core.api.Assertions.assertThatThrownBy(() -> producer.enqueue(userId, userId, 987654321L))
+                .isInstanceOf(IllegalStateException.class);
+        assertThat(redis.opsForValue().get(activeExportKey())).isEqualTo(first);
+        assertThat(redis.opsForList().size(queueName)).isEqualTo(1);
+        assertThat(redis.opsForList().index(queueName, 0)).isEqualTo(redis.opsForValue().get("job_json:" + first));
     }
 
     @Test
-    void rankIncludesPriorityJobsButNotSubscriptionsOrLaterArrivals() {
-        seedQueuedExport("earlier");
-        String task = seedQueuedExport("target");
-        seedQueuedExport("later");
-        redis.opsForList().rightPush(queueName + "_subscription", "background");
-        redis.opsForList().rightPush(queueName + "_express", "priority");
-        assertThat(producer.getUserQueuePosition(task)).isEqualTo(3);
-        String payload = redis.opsForValue().get("job_json:" + task);
-        redis.opsForList().remove(queueName, 1, payload);
-        assertThat(producer.getUserQueuePosition(task)).isZero();
-        redis.opsForValue().set("job_queue:" + task, queueName + "_express");
-        redis.opsForList().rightPush(queueName + "_express", payload);
-        assertThat(producer.getUserQueuePosition(task)).isEqualTo(ExportJobProducer.EXPRESS_POSITION);
-        redis.delete("job_json:" + task);
-        assertThat(producer.getUserQueuePosition(task)).isZero();
+    void enqueueHandlesARejectedRedisTransaction() {
+        String username = "tec_test_" + namespace;
+        String password = UUID.randomUUID().toString();
+        redis.execute((RedisCallback<Object>) connection -> connection.execute("ACL",
+                bytes("SETUSER"), bytes(username), bytes("reset"), bytes("on"), bytes(">" + password),
+                bytes("~*"), bytes("+@all"), bytes("-rpush")));
+        try {
+            var config = new RedisStandaloneConfiguration(System.getenv("TEC_TEST_REDIS_HOST"),
+                    Integer.parseInt(System.getenv("TEC_TEST_REDIS_PORT")));
+            config.setUsername(username);
+            config.setPassword(password);
+            var deniedFactory = new LettuceConnectionFactory(config);
+            deniedFactory.afterPropertiesSet();
+            try {
+                var deniedRedis = new StringRedisTemplate(deniedFactory);
+                deniedRedis.afterPropertiesSet();
+                var deniedProducer = producer(deniedRedis, queueName, statsStreamKey);
+                org.assertj.core.api.Assertions.assertThatThrownBy(() -> deniedProducer.enqueue(userId, userId, "@channel"))
+                        .isInstanceOf(org.springframework.dao.DataAccessResourceFailureException.class);
+                assertThat(redis.hasKey(activeExportKey())).isFalse();
+                assertThat(redis.opsForList().size(queueName)).isZero();
+            } finally {
+                deniedFactory.destroy();
+            }
+        } finally {
+            com.tcleaner.RedisTestAcl.deleteUser(username);
+        }
     }
 
     @Test
-    void replayOfInitialReferencePreservesTheCurrentCard() {
-        String task = seedQueuedExport("reference");
-        assertThat(producer.storeQueueMsgId(task, userId, 17)).isTrue();
-        assertThat(producer.storeQueueMsgIdIfCurrent(userId, task, userId, 18)).isTrue();
-        // The stale caller must know that its own card is not the active one.
-        assertThat(producer.storeQueueMsgId(task, userId, 17)).isFalse();
-        assertThat(producer.getQueueMessageRef(task).messageId()).isEqualTo(18);
+    void enqueueUsesDurablePayloadWhenRedisLosesTheReply() throws Exception {
+        try (var proxy = new RedisReplyDropProxy(System.getenv("TEC_TEST_REDIS_HOST"),
+                Integer.parseInt(System.getenv("TEC_TEST_REDIS_PORT")), Long.toString(userId))) {
+            var proxyFactory = proxyConnectionFactory(proxy);
+            try {
+                var proxiedRedis = new StringRedisTemplate(proxyFactory);
+                proxiedRedis.afterPropertiesSet();
+                String taskId = producer(proxiedRedis, queueName, statsStreamKey).enqueue(userId, userId, "@channel");
+                taskIds.add(taskId);
+                assertThat(proxy.dropped()).isTrue();
+                assertThat(taskId).isNotNull();
+                assertThat(redis.opsForValue().get(activeExportKey())).isEqualTo(taskId);
+                assertThat(redis.opsForList().size(queueName)).isEqualTo(1);
+                assertThat(redis.opsForList().index(queueName, 0)).isEqualTo(redis.opsForValue().get("job_json:" + taskId));
+            } finally {
+                proxyFactory.destroy();
+            }
+        }
     }
 
     @Test
-    void laterArrivalsDoNotMoveTheInitialCardBehindThem() {
-        var controlled = org.mockito.Mockito.spy(producer);
-        var messenger = mock(BotMessenger.class);
-        var users = mock(BotUserUpserter.class);
-        var sessions = new BotSessionRegistry();
-        var i18n = new BotI18n(new BotI18nConfig().botMessageSource());
-        var lang = com.tcleaner.core.BotLanguage.EN;
-        when(users.resolveLanguage(userId)).thenReturn(lang);
-        var commands = new ExportBotCommandHandler(controlled, messenger, i18n,
-                new BotKeyboards(i18n), sessions, users, new QueueDisplayBuilder(i18n));
-        org.mockito.Mockito.doAnswer(call -> {
-            String id = seedQueuedExport("first");
-            redis.opsForList().rightPush(queueName, "later arrival");
-            return id;
-        }).when(controlled).enqueue(userId, userId, "fixture", null, null, null,
-                i18n.msg(lang, "bot.button.cancel_export"));
-        commands.handleMessageText(userId, userId, "@fixture", BotWorkAdmission.IMMEDIATE);
-        commands.startExport(userId, userId, 0, BotWorkAdmission.IMMEDIATE);
-        verify(messenger).sendWithKeyboardGetId(org.mockito.ArgumentMatchers.eq(userId),
-                org.mockito.ArgumentMatchers.contains(i18n.msg(lang, "bot.queue.starting")), any());
+    void keepsOriginalFailureWhenItsRedisConfirmationAlsoFails() throws Exception {
+        try (var proxy = new RedisReplyDropProxy(System.getenv("TEC_TEST_REDIS_HOST"),
+                Integer.parseInt(System.getenv("TEC_TEST_REDIS_PORT")), Long.toString(userId), true)) {
+            var proxyFactory = proxyConnectionFactory(proxy);
+            try {
+                var proxiedRedis = new StringRedisTemplate(proxyFactory);
+                proxiedRedis.afterPropertiesSet();
+                ExportJobProducer proxiedProducer = producer(proxiedRedis, queueName, statsStreamKey);
+                RuntimeException thrown = org.junit.jupiter.api.Assertions.assertThrows(RuntimeException.class,
+                        () -> proxiedProducer.enqueue(userId, userId, "@channel"));
+                assertThat(proxy.dropped()).isTrue();
+                assertThat(thrown.getSuppressed()).hasSize(1);
+                assertThat(thrown.getSuppressed()[0]).isNotSameAs(thrown);
+                String taskId = redis.opsForValue().get(activeExportKey());
+                assertThat(taskId).isNotNull();
+                taskIds.add(taskId);
+                assertThat(redis.opsForList().size(queueName)).isEqualTo(1);
+                assertThat(redis.opsForValue().get("job_json:" + taskId)).isNotNull();
+            } finally {
+                proxyFactory.destroy();
+            }
+        }
     }
 
     @Test
-    void acceptedCancelCannotExpireWhileThePayloadRemainsQueued() throws Exception {
-        String taskId = seedQueuedExport("durable_cancel");
-        assertThat(producer.requestCancelIfCurrent(userId, taskId).accepted()).isTrue();
-        // Simulate process loss before the second script commits the event.
-        assertThat(redis.getExpire("cancel_export:" + taskId)).isEqualTo(-1L);
-        assertThat(redis.opsForList().size(queueName)).isEqualTo(1L);
-    }
+    void manualAndSubscriptionJobsUseTheirOwnLinkSettings() throws Exception {
+        database.setPreferences(userId, null, true);
+        taskIds.add(producer.enqueue(userId, userId, "@channel"));
+        taskIds.add(producer.enqueueSubscription(userId, userId, "@channel", null, null, null, 5L, false));
+        taskIds.add(producer.enqueueSubscription(userId, userId, "@channel", null, null, null, 6L, true));
 
-    @org.junit.jupiter.params.ParameterizedTest
-    @org.junit.jupiter.params.provider.ValueSource(strings = {"job:delivery-started:", "recovery:review:blocked:"})
-    void expiredSendingLeaseCannotCancelAnUnconfirmedDelivery(String prefix) throws Exception {
-        String taskId = seedQueuedExport("uncertain_delivery");
-        String fence = prefix + taskId;
-        redis.opsForValue().set(fence, taskId);
-        assertThat(producer.requestCancelIfCurrent(userId, taskId).status())
-                .isEqualTo(ExportJobProducer.CancelStatus.TOO_LATE);
-        assertThat(redis.hasKey("cancel_export:" + taskId)).isFalse();
-        assertThat(redis.opsForValue().get(activeExportKey())).isEqualTo(taskId);
+        var mapper = new ObjectMapper();
+        assertThat(mapper.readTree(redis.opsForList().index(queueName, 0)).path("preserve_links").asBoolean()).isTrue();
+        var scheduled = redis.opsForList().range(queueName + "_subscription", 0, -1);
+        assertThat(scheduled).hasSize(2);
+        assertThat(mapper.readTree(scheduled.get(0)).has("preserve_links")).isFalse();
+        assertThat(mapper.readTree(scheduled.get(1)).path("preserve_links").asBoolean()).isTrue();
     }
 
     @Test
-    void queuedCancellationCommitsRemovalTerminalMarkerAndEventTogether() throws Exception {
-        String taskId = seedQueuedExport("atomic_cancel");
-        String meta = "staging:meta:" + taskId;
-        redis.opsForValue().set(meta, new ObjectMapper().writeValueAsString(Map.of(
-                "payload", redis.opsForValue().get("job_json:" + taskId), "queue", queueName + "_staging")));
-        redis.opsForValue().set("staging:recovery-attempts:" + taskId, "1");
-        String newOwner = newTaskId("new_owner");
-        ExportJobProducer.CancelRequestResult request = producer.requestCancelIfCurrent(userId, taskId);
-        assertThat(request.accepted()).isTrue();
-        redis.opsForValue().set(activeExportKey(), newOwner);
+    void selectedLanguageTravelsWithInteractiveAndSubscriptionJobs() throws Exception {
+        database.setPreferences(userId, "pt-BR", false);
+        taskIds.add(producer.enqueue(userId, userId, "@channel"));
+        taskIds.add(producer.enqueueSubscription(userId, userId, "@channel", null, null, null, 5L, false));
+        var mapper = new ObjectMapper();
+        assertThat(mapper.readTree(redis.opsForList().index(queueName, 0)).path("language").asText()).isEqualTo("pt-BR");
+        assertThat(mapper.readTree(redis.opsForList().index(queueName + "_subscription", 0))
+                .path("language").asText()).isEqualTo("pt-BR");
+    }
 
-        producer.completeCancelRequest(userId, taskId, request, true);
-
-        assertThat(producer.isJobCancelled(taskId)).isTrue();
-        assertThat(redis.hasKey(meta)).isFalse();
-        assertThat(redis.hasKey("staging:recovery-attempts:" + taskId)).isFalse();
-        assertThat(redis.hasKey("job:completed:" + taskId)).isTrue();
-        assertThat(redis.hasKey("cancel_export:" + taskId)).isFalse();
-        assertThat(redis.hasKey("job_json:" + taskId)).isFalse();
-        assertThat(redis.opsForList().size(queueName)).isZero();
-        assertThat(redis.opsForStream().size(statsStreamKey)).isEqualTo(1L);
+    @Test
+    void enqueueSubscriptionPublishesStats() throws Exception {
+        var publisher = new StatsStreamPublisher(redis, new ObjectMapper().registerModule(new JavaTimeModule()),
+                new StatsStreamProperties(statsStreamKey, null, null, 100, true));
+        var producerWithPublisher = producerWithPublisher(publisher);
+        String taskId = producerWithPublisher.enqueueSubscription(userId, userId, "@statchan", 317,
+                "2026-01-01", "2026-01-31", 10L);
+        taskIds.add(taskId);
         var records = redis.opsForStream().range(statsStreamKey, Range.unbounded());
         assertThat(records).hasSize(1);
-        Object rawEventPayload = records.get(0).getValue().get("payload");
-        assertThat(rawEventPayload).isInstanceOf(String.class);
-        JsonNode eventPayload = new ObjectMapper().readTree((String) rawEventPayload);
-        assertThat(eventPayload.path("queue_message_ref_final").asBoolean()).isTrue();
-        assertThat(redis.opsForValue().get(activeExportKey())).isEqualTo(newOwner);
-        assertThat(producer.isQueueProgressAllowed(userId, taskId, 123L, 77)).isFalse();
+        var event = new ObjectMapper().readTree(String.valueOf(records.get(0).getValue().get("payload")));
+        assertThat(event.path("topic_id").asInt()).isEqualTo(317);
+        assertThat(event.path("task_id").asText()).isEqualTo(taskId);
     }
 
     @Test
-    void wrongTypeEventStreamLeavesQueuedTaskAndRequestForRetry() {
-        String taskId = seedQueuedExport("cancel_retry");
-        redis.opsForValue().set(statsStreamKey, "wrong-type");
-        ExportJobProducer.CancelRequestResult request = producer.requestCancelIfCurrent(userId, taskId);
-
-        producer.completeCancelRequest(userId, taskId, request);
-
-        assertThat(producer.isJobCancelled(taskId)).isFalse();
-        assertThat(redis.hasKey("job:completed:" + taskId)).isFalse();
-        assertThat(redis.opsForList().range(queueName, 0, -1))
-                .containsOnly("{\"task_id\":\"" + taskId + "\"}");
-        assertThat(redis.opsForValue().get("cancel_export:" + taskId)).isEqualTo("1");
-
-        redis.delete(statsStreamKey);
-        producer.completeCancelRequest(userId, taskId, request);
-
-        assertThat(producer.isJobCancelled(taskId)).isTrue();
-        assertThat(redis.opsForStream().size(statsStreamKey)).isEqualTo(1L);
-        assertThat(redis.opsForList().size(queueName)).isZero();
-    }
-
-    @Test
-    void replacedDeletedProgressCardIsIdempotentAndCannotOverwriteAnotherCard() {
-        String id = newTaskId("cancel_card");
-        var old = new ExportJobProducer.QueueMessageRef(userId, 7);
-        assertThat(producer.storeQueueMsgId(id, userId, 7)).isTrue();
-        assertThat(producer.replaceRejectedQueueMessage(id, old, 17)).isTrue();
-        assertThat(producer.replaceRejectedQueueMessage(id, old, 17)).isTrue();
-        assertThat(producer.replaceRejectedQueueMessage(id, old, 18)).isFalse();
-        assertThat(producer.storeQueueMsgId(id, userId, 7)).isFalse();
-        assertThat(producer.getQueueMessageRef(id)).isEqualTo(new ExportJobProducer.QueueMessageRef(userId, 17));
-    }
-
-    @Test
-    void stagingWindowIsStillActiveAndFallsThroughToWorkerFinalization() {
-        String taskId = newTaskId("staging_window");
-        String processingQueue = queueName + "_processing";
-        String payload = "{\"task_id\":\"" + taskId + "\"}";
-        redis.opsForValue().set(activeExportKey(), taskId);
-        redis.opsForValue().set("job_json:" + taskId, payload);
-        redis.opsForValue().set("job_queue:" + taskId, queueName);
-        redis.opsForValue().set("queue_msg:" + taskId, "123:77");
-        redis.opsForList().rightPush(processingQueue, payload);
-
-        assertThat(producer.getActiveExport(userId)).isEqualTo(taskId);
-        ExportJobProducer.CancelRequestResult request = producer.requestCancelIfCurrent(userId, taskId);
-        producer.completeCancelRequest(userId, taskId, request);
-
-        assertThat(request.accepted()).isTrue();
-        assertThat(producer.isJobCancelled(taskId)).isFalse();
-        assertThat(redis.opsForValue().get("cancel_export:" + taskId)).isEqualTo("1");
-        assertThat(redis.opsForList().size(processingQueue)).isEqualTo(1L);
-    }
-
-    @Test
-    void stagingCancellationWithoutMessageRefIsIngestedAndAcknowledgedOnceOnRealRedis() throws Exception {
-        String taskId = newTaskId("staging_cancel_without_ref");
-        String processingQueue = queueName + "_processing";
-        String newOwner = newTaskId("new_owner");
-        String streamGroup = "cancel-integration-" + namespace;
-        String payload = "{\"task_id\":\"" + taskId + "\"}";
-        redis.opsForValue().set(activeExportKey(), taskId);
-        redis.opsForValue().set("job_json:" + taskId, payload);
-        redis.opsForValue().set("job_queue:" + taskId, queueName);
-        redis.opsForValue().set("job:processing:" + taskId, "processing");
-        redis.opsForList().rightPush(processingQueue, payload);
-        redis.opsForSet().add("staging:jobs", taskId);
-        redis.opsForValue().set("staging:meta:" + taskId,
-                "{\"queue\":\"" + processingQueue + "\",\"payload\":\""
-                        + payload.replace("\"", "\\\"") + "\"}");
-        String refStateKey = "queue_msg_ref_state:" + taskId;
-        redis.opsForValue().set(refStateKey, "pending", Duration.ofDays(7));
-
-        ExportJobProducer.CancelRequestResult cancel = producer.requestCancelIfCurrent(userId, taskId);
-        assertThat(cancel.accepted()).isTrue();
-        redis.opsForValue().set(activeExportKey(), newOwner);
-        producer.completeCancelRequest(userId, taskId, cancel, true);
-        assertThat(redis.opsForList().size(processingQueue)).isEqualTo(1L);
-        assertThat(producer.getQueueMessageRef(taskId)).isNull();
-        assertThat(producer.isQueueMessageRefFinal(taskId)).isFalse();
-        assertThat(redis.opsForValue().get(activeExportKey())).isEqualTo(newOwner);
-
-        // Model the seven-day pending marker expiring before a replayed worker
-        // event is consumed. The event has no finality flag in this recovery
-        // path, so the bot must resolve the absent state as terminal itself.
-        redis.expire(refStateKey, Duration.ofMillis(1));
-        Thread.sleep(25L);
-        assertThat(redis.opsForValue().get(refStateKey)).isNull();
-        assertThat(producer.isQueueMessageRefFinal(taskId)).isTrue();
-
-        StatsEventPayload workerEvent = StatsEventPayload.builder()
-                .type(StatsEventType.EXPORT_CANCELLED)
-                .taskId(taskId)
-                .botUserId(userId)
-                .status("cancelled")
-                .source("worker")
-                .build();
-        redis.opsForStream().add(statsStreamKey, Map.of(
-                "payload", new ObjectMapper().registerModule(new JavaTimeModule())
-                        .writeValueAsString(workerEvent)));
-        redis.opsForStream().createGroup(statsStreamKey, ReadOffset.from("0-0"), streamGroup);
-
-        BotMessenger messenger = mock(BotMessenger.class);
-        BotExportStatusNotifier notifier = new BotExportStatusNotifier(
-                producer, messenger, new BotI18n(mock(MessageSource.class)), mock(BotUserUpserter.class));
-        ObjectProvider<BotExportStatusNotifier> notifierProvider = mock(ObjectProvider.class);
-        when(notifierProvider.getIfAvailable()).thenReturn(notifier);
-        ExportEventIngestionService ingestion = mock(ExportEventIngestionService.class);
-        ObjectProvider<ExportEventIngestionService> ingestionProvider = mock(ObjectProvider.class);
-        when(ingestionProvider.getIfAvailable()).thenReturn(ingestion);
-        AtomicInteger ingestCount = new AtomicInteger();
-        org.mockito.Mockito.doAnswer(invocation -> {
-            ingestCount.incrementAndGet();
-            return null;
-        }).when(ingestion).ingest(any(StatsEventPayload.class));
-        StatsStreamProperties streamProps = new StatsStreamProperties(
-                statsStreamKey, streamGroup, "java-test", 100, true);
-        StatsStreamConsumer streamConsumer = new StatsStreamConsumer(
-                new ObjectMapper().registerModule(new JavaTimeModule()), redis, streamProps,
-                ingestionProvider, notifierProvider, mock(TaskScheduler.class));
-
-        List<MapRecord<String, Object, Object>> records = redis.opsForStream().read(
-                Consumer.from(streamProps.group(), streamProps.consumer()),
-                StreamReadOptions.empty().count(1),
-                StreamOffset.create(streamProps.key(), ReadOffset.lastConsumed()));
-        assertThat(records).hasSize(1);
-
-        streamConsumer.onMessage(asStringRecord(streamProps.key(), records.get(0)));
-
-        assertThat(ingestCount.get()).isEqualTo(1);
-        assertThat(redis.opsForStream().pending(streamProps.key(), streamProps.group())
-                .getTotalPendingMessages()).isZero();
-        List<MapRecord<String, Object, Object>> redelivered = redis.opsForStream().read(
-                Consumer.from(streamProps.group(), streamProps.consumer()),
-                StreamReadOptions.empty().count(1),
-                StreamOffset.create(streamProps.key(), ReadOffset.lastConsumed()));
-        assertThat(redelivered).isNullOrEmpty();
-        verify(ingestion, times(1)).ingest(any(StatsEventPayload.class));
-        verifyNoInteractions(messenger);
-    }
-
-    private static MapRecord<String, String, String> asStringRecord(
-            String stream, MapRecord<String, Object, Object> record) {
-        return StreamRecords.newRecord()
-                .in(stream)
-                .withId(record.getId())
-                .ofMap(Map.of("payload", String.valueOf(record.getValue().get("payload"))));
-    }
-
-    @Test
-    void committedButLostLuaReplyIsResolvedFromDurableMarker() {
-        String taskId = seedQueuedExport("cancel_lost_reply");
-        ExportJobProducer.CancelRequestResult request = producer.requestCancelIfCurrent(userId, taskId);
-        LostReplyRedisTemplate lostReplyRedis = new LostReplyRedisTemplate(factory, taskId);
-        lostReplyRedis.afterPropertiesSet();
-        producer = producer(lostReplyRedis, queueName, statsStreamKey);
-
-        producer.completeCancelRequest(userId, taskId, request);
-
-        assertThat(producer.isJobCancelled(taskId)).isTrue();
-        assertThat(redis.opsForList().size(queueName)).isZero();
-        assertThat(redis.opsForStream().size(statsStreamKey)).isEqualTo(1L);
-    }
-
-    private String seedQueuedExport(String label) {
-        String taskId = newTaskId(label);
-        String payload = "{\"task_id\":\"" + taskId + "\"}";
-        redis.opsForValue().set(activeExportKey(), taskId);
-        redis.opsForValue().set("job_json:" + taskId, payload);
-        redis.opsForValue().set("job_queue:" + taskId, queueName);
-        redis.opsForList().rightPush(queueName, payload);
-        return taskId;
-    }
-
-    private String newTaskId(String label) {
-        String taskId = "export_" + namespace + "_" + label;
-        taskIds.add(taskId);
-        return taskId;
-    }
-
-    private String activeExportKey() {
-        return "active_export:" + userId;
-    }
-
-    @SuppressWarnings("unchecked")
-    private static ExportJobProducer producer(
-            StringRedisTemplate template, String queueName, String statsStreamKey) {
-        ObjectProvider<StatsStreamPublisher> provider = mock(ObjectProvider.class);
-        ExportJobProducer result = new ExportJobProducer(template,
-                new ObjectMapper().registerModule(new JavaTimeModule()), queueName, provider,
-                    mock(BotUserUpserter.class), mock(ExportAccess.class));
-        ReflectionTestUtils.setField(result, "statsStreamKey", statsStreamKey);
-        return result;
-    }
-
-    private static final class LostReplyRedisTemplate extends StringRedisTemplate {
-        private final String taskId;
-        private boolean loseReply = true;
-
-        private LostReplyRedisTemplate(LettuceConnectionFactory factory, String taskId) {
-            super(factory);
-            this.taskId = taskId;
-        }
-
-        @Override
-        public <T> T execute(RedisScript<T> script, List<String> keys, Object... args) {
-            T result = super.execute(script, keys, args);
-            if (loseReply && args.length == 5 && taskId.equals(args[0])) {
-                loseReply = false;
-                throw new IllegalStateException("Redis committed but response was lost");
+    void publishStatsSwallowsException() {
+        String username = "tec_test_" + namespace;
+        String password = UUID.randomUUID().toString();
+        redis.execute((RedisCallback<Object>) connection -> connection.execute("ACL",
+                bytes("SETUSER"), bytes(username), bytes("reset"), bytes("on"), bytes(">" + password),
+                bytes("~*"), bytes("+@all"), bytes("-xadd")));
+        try {
+            var config = new RedisStandaloneConfiguration(System.getenv("TEC_TEST_REDIS_HOST"),
+                    Integer.parseInt(System.getenv("TEC_TEST_REDIS_PORT")));
+            config.setUsername(username);
+            config.setPassword(password);
+            var deniedFactory = new LettuceConnectionFactory(config);
+            deniedFactory.afterPropertiesSet();
+            try {
+                var deniedRedis = new StringRedisTemplate(deniedFactory);
+                deniedRedis.afterPropertiesSet();
+                org.assertj.core.api.Assertions.assertThatThrownBy(() ->
+                        deniedRedis.opsForStream().add(statsStreamKey, Map.of("payload", "{}")))
+                        .isInstanceOf(org.springframework.dao.DataAccessException.class);
+                var publisher = new StatsStreamPublisher(deniedRedis, new ObjectMapper().registerModule(new JavaTimeModule()),
+                        new StatsStreamProperties(statsStreamKey, null, null, 100, true));
+                String taskId = producerWithPublisher(publisher).enqueue(userId, userId, "@stats_failure",
+                        "2026-01-01", "2026-01-31");
+                taskIds.add(taskId);
+                assertThat(redis.opsForList().size(queueName)).isEqualTo(1);
+                assertThat(redis.opsForStream().size(statsStreamKey)).isZero();
+            } finally {
+                deniedFactory.destroy();
             }
-            return result;
+        } finally {
+            com.tcleaner.RedisTestAcl.deleteUser(username);
         }
+    }
+
+    @Test
+    void producerContainsRealAsyncPublisherRejection() {
+        try (var context = new org.springframework.context.annotation.AnnotationConfigApplicationContext()) {
+            context.register(AsyncPublisherConfiguration.class);
+            context.registerBean("taskExecutor", org.springframework.scheduling.concurrent.ThreadPoolTaskExecutor.class,
+                    org.springframework.scheduling.concurrent.ThreadPoolTaskExecutor::new);
+            context.registerBean(StatsStreamPublisher.class, () -> new StatsStreamPublisher(redis,
+                    new ObjectMapper().registerModule(new JavaTimeModule()),
+                    new StatsStreamProperties(statsStreamKey, null, null, 100, true)));
+            context.refresh();
+            context.getBean(org.springframework.scheduling.concurrent.ThreadPoolTaskExecutor.class).shutdown();
+            var publisher = context.getBean(StatsStreamPublisher.class);
+            org.assertj.core.api.Assertions.assertThatThrownBy(() -> publisher.publish(null))
+                    .isInstanceOf(org.springframework.core.task.TaskRejectedException.class);
+            String taskId = producerWithPublisher(publisher).enqueue(userId, userId, "@stats_failure",
+                    "2026-01-01", "2026-01-31");
+            taskIds.add(taskId);
+            assertThat(redis.opsForList().size(queueName)).isEqualTo(1);
+            assertThat(redis.opsForStream().size(statsStreamKey)).isZero();
+        }
+    }
+
+    @Test
+    void subscriptionPayloadMetadataAndQueueAreWrittenTogether() throws Exception {
+        RedisScript<?> script = (RedisScript<?>) ReflectionTestUtils.getField(ExportJobProducer.class, "ENQUEUE_SUBSCRIPTION");
+        assertThat(script).isNotNull();
+        assertThat(script.getScriptAsString()).contains("RPUSH", "SET', KEYS[1]", "SET', KEYS[2]",
+                "INFO', 'memory", "16777216", "payload_bytes * 2");
+        String taskId = producer.enqueueSubscription(userId, userId, "@anotherchannel", 317,
+                "2026-02-01", "2026-02-28", 77L);
+        taskIds.add(taskId);
+        assertThat(taskId).startsWith("sub_");
+        String payloadText = redis.opsForList().index(queueName + "_subscription", 0);
+        assertThat(payloadText).isEqualTo(redis.opsForValue().get("job_json:" + taskId));
+        assertThat(redis.opsForValue().get("job_queue:" + taskId)).isEqualTo(queueName + "_subscription");
+        assertThat(redis.hasKey(activeExportKey())).isFalse();
+        var payload = new ObjectMapper().readTree(payloadText);
+        assertThat(payload.path("source").asText()).isEqualTo("subscription");
+        assertThat(payload.path("topic_id").asInt()).isEqualTo(317);
+        assertThat(payload.path("subscription_id").asLong()).isEqualTo(77L);
+    }
+
+    @Test
+    void enqueueOverloadsWriteTheRequestedChatAndDates() throws Exception {
+        String first = producer.enqueue(userId, userId, 100L);
+        taskIds.add(first);
+        redis.delete(activeExportKey());
+        String second = producer.enqueue(userId, userId, 200L, "2026-01-01", "2026-01-31");
+        taskIds.add(second);
+        redis.delete(activeExportKey());
+        String third = producer.enqueue(userId, userId, "@chan");
+        taskIds.add(third);
+        redis.delete(activeExportKey());
+        String fourth = producer.enqueue(userId, userId, "@chan2", "2026-02-01", "2026-02-28");
+        taskIds.add(fourth);
+        assertThat(List.of(first, second, third, fourth)).allMatch(id -> id.startsWith("export_"));
+        var queue = redis.opsForList().range(queueName, 0, -1);
+        assertThat(queue).hasSize(4);
+        var mapper = new ObjectMapper();
+        assertThat(mapper.readTree(queue.get(0)).path("chat_id").asLong()).isEqualTo(100L);
+        assertThat(mapper.readTree(queue.get(1)).path("chat_id").asLong()).isEqualTo(200L);
+        assertThat(mapper.readTree(queue.get(1)).path("from_date").asText()).isEqualTo("2026-01-01");
+        assertThat(mapper.readTree(queue.get(1)).path("to_date").asText()).isEqualTo("2026-01-31");
+        assertThat(mapper.readTree(queue.get(2)).path("chat_id").asText()).isEqualTo("@chan");
+        assertThat(mapper.readTree(queue.get(3)).path("chat_id").asText()).isEqualTo("@chan2");
+        assertThat(mapper.readTree(queue.get(3)).path("from_date").asText()).isEqualTo("2026-02-01");
+        assertThat(mapper.readTree(queue.get(3)).path("to_date").asText()).isEqualTo("2026-02-28");
+    }
+
+    @Test
+    void delayedWeeklyDispatchIsClampedAtTheCurrentUtcBoundary() throws Exception {
+        long lockedOwner = userId + 1;
+        String old = ExportAccess.firstFreeDate().minusDays(1) + "T12:00:00";
+        String start = ExportAccess.firstFreeDate() + "T00:00:00";
+        String taskId = producer.enqueueSubscription(lockedOwner, lockedOwner, "@channel", null, old, start, 5L, false);
+        taskIds.add(taskId);
+        String payload = redis.opsForList().index(queueName + "_subscription", 0);
+        assertThat(new ObjectMapper().readTree(payload).path("from_date").asText()).isEqualTo(start);
+        assertThat(payload).doesNotContain(old);
+        org.assertj.core.api.Assertions.assertThatThrownBy(() ->
+                producer.enqueueSubscription(lockedOwner, lockedOwner, "@channel", null, old, old, 5L, false))
+                .isInstanceOf(ExportAccess.PremiumRequired.class);
+        assertThat(redis.opsForList().size(queueName + "_subscription")).isEqualTo(1);
+    }
+
+    @Test
+    void premiumBoundaryAcceptsStrictDateAndDateTimeWithoutAllowingInvalidOrMissingDates() {
+        long lockedOwner = userId + 1;
+        var firstFree = ExportAccess.firstFreeDate();
+        String older = firstFree.minusDays(1).toString();
+        String boundary = firstFree.toString();
+        assertThat(database.access.requiresPremium(lockedOwner, older)).isTrue();
+        assertThat(database.access.requiresPremium(lockedOwner, older + "T23:59:59")).isTrue();
+        assertThat(database.access.requiresPremium(lockedOwner, boundary)).isFalse();
+        assertThat(database.access.requiresPremium(lockedOwner, boundary + "T00:00:00")).isFalse();
+        assertThat(database.access.requiresPremium(lockedOwner, null)).isTrue();
+        assertThat(database.access.requiresPremium(userId, null)).isFalse();
+        org.assertj.core.api.Assertions.assertThatThrownBy(
+                () -> database.access.requiresPremium(lockedOwner, boundary + "garbage"))
+                .isInstanceOf(java.time.format.DateTimeParseException.class);
+        org.assertj.core.api.Assertions.assertThatThrownBy(
+                () -> database.access.requiresPremium(lockedOwner, boundary + "T00:00:00garbage"))
+                .isInstanceOf(java.time.format.DateTimeParseException.class);
+    }
+
+    @Test
+    void shorterExportWithoutAnOwnerOrChatDoesNotTouchRedis() throws Exception {
+        var source = new com.tcleaner.ai.AiShorterExportService.Metadata("@fixture", null, null, null,
+                "24h", null, null, null, null, null, null);
+        var noChat = new com.tcleaner.ai.AiShorterExportService.Metadata(null, null, null, null,
+                "24h", null, null, null, null, null, null);
+        try (var proxy = new RedisReplyDropProxy(System.getenv("TEC_TEST_REDIS_HOST"),
+                Integer.parseInt(System.getenv("TEC_TEST_REDIS_PORT")), "unused")) {
+            var proxyFactory = proxyConnectionFactory(proxy);
+            try {
+                var proxiedRedis = new StringRedisTemplate(proxyFactory);
+                proxiedRedis.afterPropertiesSet();
+                var proxiedProducer = producer(proxiedRedis, queueName, statsStreamKey);
+                org.junit.jupiter.api.Assertions.assertThrows(IllegalArgumentException.class,
+                        () -> proxiedProducer.enqueueShorter(0, userId, source));
+                org.junit.jupiter.api.Assertions.assertThrows(IllegalArgumentException.class,
+                        () -> proxiedProducer.enqueueShorter(userId, userId, noChat));
+                assertThat(proxy.commands()).isZero();
+            } finally {
+                proxyFactory.destroy();
+            }
+        }
+    }
+
+    @Test
+    void shorterExportPreservesTheOriginalSelectionInQueuedPayload() throws Exception {
+        var metadata = new com.tcleaner.ai.AiShorterExportService.Metadata("@fixture", 8, 900, 1234,
+                "30d", "2026-03-01", "2026-03-21", "include terms", "exclude terms", true, "recovery-7");
+        String taskId = producer.enqueueShorter(userId, 99, metadata);
+        taskIds.add(taskId);
+        assertThat(taskId).startsWith("export_");
+        var payload = new ObjectMapper().readTree(redis.opsForList().index(queueName, 0));
+        assertThat(payload.path("chat_id").asText()).isEqualTo("@fixture");
+        assertThat(payload.path("topic_id").asInt()).isEqualTo(8);
+        assertThat(payload.path("limit").asInt()).isEqualTo(900);
+        assertThat(payload.path("offset_id").asInt()).isEqualTo(1234);
+        assertThat(payload.path("period_preset").asText()).isEqualTo("30d");
+        assertThat(payload.path("from_date").asText()).isEqualTo("2026-03-01");
+        assertThat(payload.path("to_date").asText()).isEqualTo("2026-03-21");
+        assertThat(payload.path("keywords").asText()).isEqualTo("include terms");
+        assertThat(payload.path("exclude_keywords").asText()).isEqualTo("exclude terms");
+        assertThat(payload.path("recovery_id").asText()).isEqualTo("recovery-7");
+        assertThat(payload.path("preserve_links").asBoolean()).isTrue();
+    }
+
+    @Test
+    void shorterExportWithCachedSourceUsesExpressQueueAndPreservesExplicitFalse() throws Exception {
+        database.setPreferences(userId, null, true);
+        String chat = "@fixture_" + namespace;
+        String canonical = "-" + userId;
+        String canonicalKey = "canonical:" + chat;
+        String rangesKey = "cache:ranges:" + canonical;
+        memoryFixtureKeys.add(canonicalKey);
+        memoryFixtureKeys.add(rangesKey);
+        redis.opsForValue().set(canonicalKey, canonical);
+        redis.opsForValue().set(rangesKey, "[[1, 200]]");
+        var metadata = new com.tcleaner.ai.AiShorterExportService.Metadata(chat, null, null, null,
+                "24h", "2026-03-01T00:00:00", "2026-03-02T00:00:00", null, null, false, "recovery-7");
+        taskIds.add(producer.enqueueShorter(userId, userId, metadata));
+        var payload = new ObjectMapper().readTree(redis.opsForList().index(queueName + "_express", 0));
+        assertThat(payload.has("preserve_links")).isTrue();
+        assertThat(payload.path("preserve_links").asBoolean()).isFalse();
+        assertThat(payload.path("offset_id").asInt()).isZero();
+        assertThat(payload.path("limit").asInt()).isZero();
     }
 
     @Test

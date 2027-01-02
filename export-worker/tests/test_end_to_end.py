@@ -36,10 +36,7 @@ class TestExportWorkerE2E:
 
             redis = aioredis.from_url("redis://localhost:6379/13", decode_responses=True)
             try:
-                try:
-                    await redis.ping()
-                except Exception:
-                    pytest.skip("real Redis is required for Lua queue integration")
+                assert await redis.ping()
                 await redis.flushdb()
                 consumer = QueueConsumer()
                 consumer.redis_client = redis
@@ -102,10 +99,7 @@ class TestExportWorkerE2E:
             queue_settings.STATS_STREAM_KEY = "stats:events"
             redis = aioredis.from_url("redis://localhost:6379/12", decode_responses=True)
             try:
-                try:
-                    await redis.ping()
-                except Exception:
-                    pytest.skip("real Redis is required for Lua queue integration")
+                assert await redis.ping()
                 await redis.flushdb()
                 consumer = QueueConsumer()
                 consumer.redis_client = redis
@@ -139,10 +133,7 @@ class TestExportWorkerE2E:
 
             redis = aioredis.from_url("redis://localhost:6379/11", decode_responses=True)
             try:
-                try:
-                    await redis.ping()
-                except Exception:
-                    pytest.skip("real Redis is required for Lua queue integration")
+                assert await redis.ping()
                 await redis.flushdb()
                 consumer = QueueConsumer()
                 consumer.redis_client = redis
@@ -180,10 +171,7 @@ class TestExportWorkerE2E:
             queue_settings.STATS_STREAM_KEY = "stats:events"
             redis = aioredis.from_url("redis://localhost:6379/10", decode_responses=True)
             try:
-                try:
-                    await redis.ping()
-                except Exception:
-                    pytest.skip("real Redis is required for Lua queue integration")
+                assert await redis.ping()
                 await redis.flushdb()
                 consumer = QueueConsumer()
                 consumer.redis_client = redis
@@ -219,8 +207,7 @@ class TestExportWorkerE2E:
             queue_settings.REDIS_SUBSCRIPTION_QUEUE_SUFFIX = "_subscription"
             queue_settings.STATS_STREAM_KEY = "stats:events"
 
-            # Use real Redis because fakeredis does not execute this Lua recovery
-            # transaction. The end-to-end CI environment provides Redis locally.
+            # The end-to-end CI job provides a dedicated Redis for Lua recovery.
             redis = aioredis.from_url("redis://localhost:6379/14", decode_responses=True)
             await redis.flushdb()
             consumer = QueueConsumer()
@@ -284,7 +271,7 @@ class TestExportWorkerE2E:
             await redis.ping()
         except (aioredis.ConnectionError, aioredis.TimeoutError):
             await redis.aclose()
-            pytest.skip("real Redis required for recovery ownership test")
+            raise
         monkeypatch.setattr(queue_consumer, "MAX_RECOVERY_REVIEW_ENTRIES", 1)
         suffix = uuid.uuid4().hex
         with patch("queue_consumer.settings") as queue_settings:
@@ -334,46 +321,43 @@ class TestExportWorkerE2E:
             await redis.srem("staging:jobs", task)
             await redis.aclose()
 
-    async def test_cancel_then_immediate_new_export_keeps_new_owner_and_reports_after_stop(self):
+    async def test_cancel_then_immediate_new_export_keeps_new_owner_and_reports_after_stop(self, staged_queue):
         from main import ExportWorker
+        from queue_consumer import settings
 
-        class InMemoryRedis:
-            def __init__(self):
-                self.values = {"active_export:42": "export_old"}
-
-            async def get(self, key):
-                return self.values.get(key)
-
-            async def delete(self, key):
-                return int(self.values.pop(key, None) is not None)
-
-            async def eval(self, script, key_count, key, expected_value):
-                assert key_count == 1
-                assert "redis.call('GET', KEYS[1]) == ARGV[1]" in script
-                if self.values.get(key) == expected_value:
-                    del self.values[key]
-                    return 1
-                return 0
-
-        redis = InMemoryRedis()
+        consumer, redis, queued = staged_queue
+        active = f"active_export:{queued.user_id}"
+        new_task = queued.task_id + "_new"
+        old_job = ExportRequest(task_id=queued.task_id + "_old", user_id=queued.user_id,
+                                user_chat_id=queued.user_id, chat_id=100, limit=0)
+        cancel = f"cancel_export:{old_job.task_id}"
+        marker = f"job:cancelled_event:{old_job.task_id}"
+        await redis.set(active, old_job.task_id)
+        assert await consumer.push_job(old_job)
+        assert await consumer.get_job(interactive_only=True) == old_job
         worker = ExportWorker()
         worker.control_redis = redis
-        worker.queue_consumer = AsyncMock()
+        worker.queue_consumer = consumer
         worker.java_client = None
         worker.message_cache = None
         worker.telegram_client = AsyncMock()
         worker.telegram_client.verify_and_get_info = AsyncMock(return_value=(
             True, {"title": "Test", "type": "group"}, None
         ))
-        worker._setup_processing = AsyncMock(return_value=False)
-        worker.heartbeat = AsyncMock()
 
         count_started = asyncio.Event()
         count_cancel_requested = asyncio.Event()
         allow_count_stop = asyncio.Event()
         count_stopped = asyncio.Event()
-        cancellation_committed = asyncio.Event()
-        terminal_order = []
+
+        stopped_at_commit = []
+        commit = consumer.mark_job_cancelled
+
+        async def observe_commit(*args, **kwargs):
+            stopped_at_commit.append(count_stopped.is_set())
+            return await commit(*args, **kwargs)
+
+        consumer.mark_job_cancelled = observe_commit
 
         async def stalled_count(*args, **kwargs):
             count_started.set()
@@ -386,47 +370,33 @@ class TestExportWorkerE2E:
             finally:
                 count_stopped.set()
 
-        async def mark_cancelled(task_id, bot_user_id):
-            assert count_stopped.is_set(), "terminal marker published before count request stopped"
-            terminal_order.append("stopped")
-            assert task_id == "export_old" and bot_user_id == 42
-            redis.values.pop(f"cancel_export:{task_id}", None)
-            redis.values[f"job:cancelled_event:{task_id}"] = "1"
-            cancellation_committed.set()
-            return True
-
         worker.telegram_client.get_messages_count = stalled_count
-        worker.queue_consumer.is_job_cancelled = AsyncMock(return_value=False)
-        worker.queue_consumer.mark_job_cancelled.side_effect = mark_cancelled
-
-        old_job = ExportRequest(
-            task_id="export_old", user_id=42, user_chat_id=42, chat_id=100, limit=0
-        )
         old_export = asyncio.create_task(worker.process_job(old_job))
         await asyncio.wait_for(count_started.wait(), timeout=1)
 
         # Java's atomic cancel releases the reservation immediately. A new task
         # can claim it while the old worker is unwinding its cancelled RPC.
-        redis.values["cancel_export:export_old"] = "1"
-        redis.values.pop("active_export:42")
-        redis.values["active_export:42"] = "export_new"
-
-        await asyncio.wait_for(old_export, timeout=1)
-
-        assert count_cancel_requested.is_set()
-        assert not count_stopped.is_set()
-        assert terminal_order == []
-        assert redis.values["active_export:42"] == "export_new"
-        assert "cancel_export:export_old" in redis.values
-
-        allow_count_stop.set()
-        await asyncio.wait_for(cancellation_committed.wait(), timeout=1)
-
+        await redis.mset({cancel: "1", active: new_task})
+        try:
+            await asyncio.wait_for(old_export, timeout=3)
+            assert count_cancel_requested.is_set()
+            assert not count_stopped.is_set()
+            assert not await redis.exists(marker)
+            assert await redis.get(active) == new_task
+            assert await redis.get(cancel) == "1"
+        finally:
+            allow_count_stop.set()
+        assert await redis.xread({settings.STATS_STREAM_KEY: "0"}, block=3000)
+        assert stopped_at_commit == [True]
         assert count_stopped.is_set()
-        assert terminal_order == ["stopped"]
-        assert redis.values["active_export:42"] == "export_new"
-        assert "cancel_export:export_old" not in redis.values
-        worker.queue_consumer.mark_job_cancelled.assert_awaited_once_with("export_old", 42)
+        events = await redis.xrange(settings.STATS_STREAM_KEY)
+        assert len(events) == 1
+        event = json.loads(events[0][1]["payload"])
+        assert event["type"] == "export.cancelled"
+        assert event["task_id"] == old_job.task_id and event["bot_user_id"] == queued.user_id
+        assert await redis.get(active) == new_task
+        assert not await redis.exists(cancel, f"staging:meta:{old_job.task_id}")
+        assert await redis.exists(marker)
 
     async def test_cancel_redis_failure_recovers_without_resuming_export(self, monkeypatch):
         import redis.asyncio as aioredis
@@ -1166,23 +1136,18 @@ class TestCancelSupport:
             assert is_cancelled == True
             worker.message_cache.store_messages.assert_called_once_with(job.chat_id, test_messages, topic_id=job.effective_topic_id)
 
-    async def test_cancel_cleanup_compares_active_export_task_id(self):
+    async def test_cancel_cleanup_compares_active_export_task_id(self, staged_queue):
         from main import ExportWorker
 
-        with patch('main.TelegramClient'), \
-             patch('main.QueueConsumer'), \
-             patch('main.JavaBotClient'):
-
-            worker = ExportWorker()
-            worker.control_redis = AsyncMock()
-            worker.control_redis.eval = AsyncMock(return_value=0)
-
-            await worker.clear_active_export(456, "export_old")
-
-            worker.control_redis.eval.assert_awaited_once()
-            script, num_keys, key, expected = worker.control_redis.eval.await_args.args
-            assert "GET', KEYS[1]) == ARGV[1]" in script
-            assert (num_keys, key, expected) == (1, "active_export:456", "export_old")
+        _, redis, job = staged_queue
+        worker = ExportWorker()
+        worker.control_redis = redis
+        key = f"active_export:{job.user_id}"
+        await redis.set(key, job.task_id)
+        await worker.clear_active_export(job.user_id, "export_old")
+        assert await redis.get(key) == job.task_id
+        await worker.clear_active_export(job.user_id, job.task_id)
+        assert not await redis.exists(key)
 
 
 @pytest.mark.asyncio
@@ -1195,10 +1160,7 @@ async def test_bot_api_shared_redis_slots_use_global_and_chat_keys():
     second = aioredis.from_url("redis://localhost:6379/9", decode_responses=True)
     chat = "{tec-bot-api}:chat:42"
     try:
-        try:
-            await first.ping()
-        except (aioredis.ConnectionError, aioredis.TimeoutError):
-            pytest.skip("real Redis required for cross-client admission test")
+        assert await first.ping()
         await first.delete(_BOT_API_GLOBAL, chat)
         assert await first.eval(_BOT_API_SLOT, 2, _BOT_API_GLOBAL, chat) == 0
         assert await second.pttl(chat) > 0

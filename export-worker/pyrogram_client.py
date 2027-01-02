@@ -49,6 +49,25 @@ def _flood_seconds(error: FloodWait | FloodPremiumWait) -> int:
     return int(error.value if seconds is None else seconds)
 
 
+def _history_retry_wait(error, retry_count: int, base_delay: float) -> float:
+    return max(_flood_seconds(error), base_delay * (2 ** retry_count))
+
+
+def _history_request_args(chat_id, limit, message_count, min_id, offset_id, last_offset_id, to_date):
+    args = {
+        "chat_id": chat_id,
+        "limit": limit - message_count if limit > 0 else 0,
+        "min_id": min_id + 1 if min_id > 0 else 0,
+    }
+    initial_max_id = offset_id - 1 if offset_id > 0 else 0
+    history_max_id = last_offset_id - 1 if last_offset_id > 0 else initial_max_id
+    if history_max_id > 0:
+        args["max_id"] = history_max_id
+    if to_date is not None:
+        args["offset_date"] = to_date + timedelta(seconds=1)
+    return args
+
+
 
 class ExportCancelled(Exception):
     """Raised from inside long-running Telegram API waits when the user cancels.
@@ -912,7 +931,6 @@ class TelegramClient:
             # is exclusive in this worker API: callers pass the first ID
             # after the desired range (for example gap_high + 1), while
             # Kurigram's max_id is inclusive.
-            initial_max_id = offset_id - 1 if offset_id > 0 else 0
             max_retries = settings.MAX_RETRIES
             # Dedup set is only needed after a FloodWait retry — Pyrogram's iterator
             # does not yield duplicates during a normal sequential pass. Bounded
@@ -930,30 +948,10 @@ class TelegramClient:
                         remaining_limit = limit - message_count
                         if remaining_limit <= 0:
                             return
-                    else:
-                        # Kurigram uses zero to mean unbounded; retain that
-                        # only when the caller explicitly requested no limit.
-                        remaining_limit = 0
-                    history_args = {
-                        "chat_id": chat_id,
-                        "limit": remaining_limit,
-                        # The worker treats min_id as an exclusive lower bound;
-                        # Kurigram's public min_id is inclusive.
-                        "min_id": min_id + 1 if min_id > 0 else 0,
-                    }
                     # Resume strictly below the last fully finalized message.
-                    # Keep the caller's original ceiling before the first
-                    # yield; once paging has started, tighten it on retries.
-                    history_max_id = (
-                        last_offset_id - 1 if last_offset_id > 0 else initial_max_id
+                    history_args = _history_request_args(
+                        chat_id, limit, message_count, min_id, offset_id, last_offset_id, to_date
                     )
-                    if history_max_id > 0:
-                        history_args["max_id"] = history_max_id
-                    if to_date is not None:
-                        # Pyrogram's offset_date is an anchor for older history.
-                        # Add one second so the upper boundary remains inclusive;
-                        # the precise to_date filter below still handles seconds.
-                        history_args["offset_date"] = to_date + timedelta(seconds=1)
                     history = self.client.get_chat_history(**history_args)
                     pending_messages = []
 
@@ -1099,9 +1097,7 @@ class TelegramClient:
 
                     # Respect Telegram's minimum FloodWait duration. Local
                     # backoff may extend it, but must never cap it.
-                    wait_time = max(
-                        _flood_seconds(e), settings.RETRY_BASE_DELAY * (2 ** retry_count)
-                    )
+                    wait_time = _history_retry_wait(e, retry_count, settings.RETRY_BASE_DELAY)
 
                     retry_count += 1
                     logger.warning(

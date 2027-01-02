@@ -465,14 +465,14 @@ public class ExportJobProducer {
     public long getSubscriptionQueueLength() {
         String queue = queueName + SUBSCRIPTION_QUEUE_SUFFIX;
         Long size = redis.execute(SUBSCRIPTION_BACKLOG, List.of(queue, queue + "_processing"));
-        return size == null ? 0 : size;
+        return QueueSizes.queueSize(size);
     }
 
     public long getQueueLength() {
         Long main = redis.opsForList().size(queueName);
         Long express = redis.opsForList().size(queueName + EXPRESS_QUEUE_SUFFIX);
         Long subscription = redis.opsForList().size(queueName + SUBSCRIPTION_QUEUE_SUFFIX);
-        return (main != null ? main : 0L) + (express != null ? express : 0L) + (subscription != null ? subscription : 0L);
+        return QueueSizes.sumQueueSizes(QueueSizes.sumQueueSizes(main, express), subscription);
     }
 
     /**
@@ -483,7 +483,7 @@ public class ExportJobProducer {
     public long getUserQueueLength() {
         Long main = redis.opsForList().size(queueName);
         Long express = redis.opsForList().size(queueName + EXPRESS_QUEUE_SUFFIX);
-        return (main != null ? main : 0L) + (express != null ? express : 0L);
+        return QueueSizes.sumQueueSizes(main, express);
     }
 
     public boolean hasActiveProcessingJob() {
@@ -656,11 +656,11 @@ public class ExportJobProducer {
         boolean isProcessing = Boolean.TRUE.equals(results.get(0));
         boolean isCompleted = Boolean.TRUE.equals(results.get(1));
         boolean isFailed = Boolean.TRUE.equals(results.get(2));
-        long queueSize = results.get(3) instanceof Number n3 ? n3.longValue() : 0L;
-        long expressSize = results.get(4) instanceof Number n4 ? n4.longValue() : 0L;
+        long queueSize = QueueSizes.queueSize(results.get(3));
+        long expressSize = QueueSizes.queueSize(results.get(4));
         boolean jobPayloadExists = Boolean.TRUE.equals(results.get(5));
-        long processingQueueSize = results.get(6) instanceof Number n6 ? n6.longValue() : 0L;
-        long expressProcessingQueueSize = results.get(7) instanceof Number n7 ? n7.longValue() : 0L;
+        long processingQueueSize = QueueSizes.queueSize(results.get(6));
+        long expressProcessingQueueSize = QueueSizes.queueSize(results.get(7));
         boolean cancellationCompleted = Boolean.TRUE.equals(results.get(8));
         boolean stagingTracked = Boolean.TRUE.equals(results.get(9));
 

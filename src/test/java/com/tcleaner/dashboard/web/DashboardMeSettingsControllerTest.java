@@ -1,6 +1,9 @@
 package com.tcleaner.dashboard.web;
 
-import com.tcleaner.core.TelegramExporter;
+import org.junit.jupiter.api.extension.RegisterExtension;
+import com.tcleaner.dashboard.DashboardHttp;
+import com.tcleaner.dashboard.DashboardHttpTest;
+import com.tcleaner.dashboard.DashboardDatabase;
 import com.tcleaner.dashboard.DashboardTestUsers;
 import com.tcleaner.dashboard.auth.DashboardUserDetails;
 import com.tcleaner.dashboard.domain.BotUser;
@@ -9,38 +12,27 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
-import org.springframework.boot.webmvc.test.autoconfigure.AutoConfigureMockMvc;
-import org.springframework.boot.test.context.SpringBootTest;
-import org.springframework.test.context.bean.override.mockito.MockitoBean;
-import org.springframework.test.web.servlet.MockMvc;
-import org.springframework.transaction.annotation.Transactional;
 
 import java.time.Instant;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.springframework.http.MediaType.APPLICATION_JSON;
-import static org.springframework.security.test.web.servlet.request.SecurityMockMvcRequestPostProcessors.csrf;
-import static org.springframework.security.test.web.servlet.request.SecurityMockMvcRequestPostProcessors.user;
-import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post;
-import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
 
 /**
  * POST /dashboard/api/me/settings/language — авторизация через DashboardUserDetails
  * с непустым botUserId, валидация через regex (@Pattern) + BotLanguage.fromCode (enum allow-list),
  * персист в BotUser.language через BotUserUpserter.setLanguage.
  */
-@SpringBootTest
-@AutoConfigureMockMvc
-@Transactional
+@DashboardHttpTest
 @DisplayName("DashboardMeSettingsController")
 class DashboardMeSettingsControllerTest {
 
     private static final String URL = "/dashboard/api/me/settings/language";
 
-    @Autowired private MockMvc mvc;
+    @RegisterExtension final DashboardHttp http = new DashboardHttp();
+    @RegisterExtension final DashboardDatabase database = new DashboardDatabase();
     @Autowired private BotUserRepository botUsers;
 
-    @MockitoBean private TelegramExporter mockExporter;
 
     private static final DashboardUserDetails USER_42 = DashboardTestUsers.user("alice", 42L);
     private static final DashboardUserDetails ADMIN = DashboardTestUsers.admin();
@@ -62,11 +54,9 @@ class DashboardMeSettingsControllerTest {
     @Test
     @DisplayName("POST с валидным кодом → 204, BotUser.language обновлён")
     void validCodePersistsLanguage() throws Exception {
-        mvc.perform(post(URL)
-                        .with(DashboardTestUsers.controllerPrincipal(USER_42)).with(csrf())
-                        .contentType(APPLICATION_JSON)
-                        .content("{\"language\":\"fa\"}"))
-                .andExpect(status().isNoContent());
+        http.controllers().withCsrf(USER_42).post().uri(URL).contentType(APPLICATION_JSON)
+                .body("{\"language\":\"fa\"}").exchange()
+                .expectStatus().isNoContent();
 
         assertThat(botUsers.findById(42L).orElseThrow().getLanguage()).isEqualTo("fa");
     }
@@ -74,11 +64,9 @@ class DashboardMeSettingsControllerTest {
     @Test
     @DisplayName("POST с pt-BR → 204, canonical код из enum сохраняется")
     void ptBrPersisted() throws Exception {
-        mvc.perform(post(URL)
-                        .with(DashboardTestUsers.controllerPrincipal(USER_42)).with(csrf())
-                        .contentType(APPLICATION_JSON)
-                        .content("{\"language\":\"pt-BR\"}"))
-                .andExpect(status().isNoContent());
+        http.controllers().withCsrf(USER_42).post().uri(URL).contentType(APPLICATION_JSON)
+                .body("{\"language\":\"pt-BR\"}").exchange()
+                .expectStatus().isNoContent();
 
         assertThat(botUsers.findById(42L).orElseThrow().getLanguage()).isEqualTo("pt-BR");
     }
@@ -86,11 +74,9 @@ class DashboardMeSettingsControllerTest {
     @Test
     @DisplayName("POST с невалидным regex → 400")
     void invalidRegexReturns400() throws Exception {
-        mvc.perform(post(URL)
-                        .with(DashboardTestUsers.controllerPrincipal(USER_42)).with(csrf())
-                        .contentType(APPLICATION_JSON)
-                        .content("{\"language\":\"123\"}"))
-                .andExpect(status().isBadRequest());
+        http.controllers().withCsrf(USER_42).post().uri(URL).contentType(APPLICATION_JSON)
+                .body("{\"language\":\"123\"}").exchange()
+                .expectStatus().isBadRequest();
 
         assertThat(botUsers.findById(42L).orElseThrow().getLanguage()).isNull();
     }
@@ -98,11 +84,9 @@ class DashboardMeSettingsControllerTest {
     @Test
     @DisplayName("POST с неподдерживаемым кодом (проходит regex, но нет в enum) → 400")
     void unsupportedCodeReturns400() throws Exception {
-        mvc.perform(post(URL)
-                        .with(DashboardTestUsers.controllerPrincipal(USER_42)).with(csrf())
-                        .contentType(APPLICATION_JSON)
-                        .content("{\"language\":\"xx\"}"))
-                .andExpect(status().isBadRequest());
+        http.controllers().withCsrf(USER_42).post().uri(URL).contentType(APPLICATION_JSON)
+                .body("{\"language\":\"xx\"}").exchange()
+                .expectStatus().isBadRequest();
 
         assertThat(botUsers.findById(42L).orElseThrow().getLanguage()).isNull();
     }
@@ -110,49 +94,40 @@ class DashboardMeSettingsControllerTest {
     @Test
     @DisplayName("POST с blank language → 400 (@NotBlank)")
     void blankLanguageReturns400() throws Exception {
-        mvc.perform(post(URL)
-                        .with(DashboardTestUsers.controllerPrincipal(USER_42)).with(csrf())
-                        .contentType(APPLICATION_JSON)
-                        .content("{\"language\":\"\"}"))
-                .andExpect(status().isBadRequest());
+        http.controllers().withCsrf(USER_42).post().uri(URL).contentType(APPLICATION_JSON)
+                .body("{\"language\":\"\"}").exchange()
+                .expectStatus().isBadRequest();
     }
 
     @Test
     @DisplayName("POST от ADMIN (botUserId == null) → 401")
     void adminUnauthorized() throws Exception {
-        mvc.perform(post(URL)
-                        .with(user(ADMIN)).with(csrf())
-                        .contentType(APPLICATION_JSON)
-                        .content("{\"language\":\"ru\"}"))
-                .andExpect(status().isUnauthorized());
+        http.withCsrf(ADMIN).post().uri(URL).contentType(APPLICATION_JSON).body("{\"language\":\"ru\"}")
+                .exchange()
+                .expectStatus().isUnauthorized();
     }
 
     @Test
     @DisplayName("POST от unbound USER (botUserId == null) → 401")
     void unboundUserUnauthorized() throws Exception {
-        mvc.perform(post(URL)
-                        .with(DashboardTestUsers.controllerPrincipal(UNBOUND)).with(csrf())
-                        .contentType(APPLICATION_JSON)
-                        .content("{\"language\":\"ru\"}"))
-                .andExpect(status().isUnauthorized());
+        http.controllers().withCsrf(UNBOUND).post().uri(URL).contentType(APPLICATION_JSON)
+                .body("{\"language\":\"ru\"}").exchange()
+                .expectStatus().isUnauthorized();
     }
 
     @Test
     @DisplayName("POST без аутентификации → redirect на login")
     void anonymousRedirects() throws Exception {
-        mvc.perform(post(URL).with(csrf())
-                        .contentType(APPLICATION_JSON)
-                        .content("{\"language\":\"ru\"}"))
-                .andExpect(status().is3xxRedirection());
+        http.withCsrf(null).post().uri(URL).contentType(APPLICATION_JSON).body("{\"language\":\"ru\"}")
+                .exchange()
+                .expectStatus().is3xxRedirection();
     }
 
     @Test
     @DisplayName("POST без CSRF-токена → 403 (Spring Security CSRF enforcement)")
     void missingCsrfReturns403() throws Exception {
-        mvc.perform(post(URL)
-                        .with(DashboardTestUsers.controllerPrincipal(USER_42))
-                        .contentType(APPLICATION_JSON)
-                        .content("{\"language\":\"ru\"}"))
-                .andExpect(status().isForbidden());
+        http.controllers().as(USER_42).post().uri(URL).contentType(APPLICATION_JSON)
+                .body("{\"language\":\"ru\"}").exchange()
+                .expectStatus().isForbidden();
     }
 }

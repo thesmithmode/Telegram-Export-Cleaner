@@ -259,11 +259,11 @@ backup_worker_journals() (
     shopt -s nullglob
     for name in scheduled-delivery delivery-finalizations; do
         src="$BASE/cache/$name.db"
-        if [[ ! -f "$src" ]]; then
-            if [[ -e "$src" || -L "$src" ]]; then
-                echo "ERROR: expected worker journal file: $src" >&2
-                return 1
-            fi
+        if [[ -L "$src" || ( -e "$src" && ! -f "$src" ) ]]; then
+            echo "ERROR: expected worker journal file: $src" >&2
+            return 1
+        fi
+        if [[ ! -e "$src" ]]; then
             for old in "$BACKUPS"/worker-journals-*.tar; do
                 tar -tf "$old" > "$work/inventory" || return 1
                 if grep -Fxq -- "$name.db.gz" "$work/inventory"; then

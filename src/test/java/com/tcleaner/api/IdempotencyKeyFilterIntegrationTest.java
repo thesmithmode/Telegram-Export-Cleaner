@@ -1,156 +1,179 @@
 package com.tcleaner.api;
 
 import org.junit.jupiter.api.AfterEach;
-import org.junit.jupiter.api.Assumptions;
-import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
-import org.springframework.data.redis.connection.RedisStandaloneConfiguration;
-import org.springframework.data.redis.connection.lettuce.LettuceConnectionFactory;
+import org.junit.jupiter.api.io.TempDir;
+import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.beans.factory.annotation.Value;
+import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.data.redis.core.StringRedisTemplate;
-import org.springframework.mock.web.MockFilterChain;
-import org.springframework.mock.web.MockHttpServletRequest;
-import org.springframework.mock.web.MockHttpServletResponse;
+import org.springframework.test.context.DynamicPropertyRegistry;
+import org.springframework.test.context.DynamicPropertySource;
+
+import java.net.URI;
+import java.nio.file.Path;
+import java.net.ServerSocket;
+import java.net.http.HttpClient;
+import java.net.http.HttpRequest;
+import java.net.http.HttpResponse;
+import java.time.Duration;
 import java.util.LinkedHashSet;
 import java.util.Set;
 import java.util.UUID;
+import java.util.concurrent.CyclicBarrier;
+import java.util.concurrent.Executors;
+import java.util.concurrent.TimeUnit;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.awaitility.Awaitility.await;
 
+@SpringBootTest(webEnvironment = SpringBootTest.WebEnvironment.RANDOM_PORT,
+        properties = {"server.address=127.0.0.1", "telegram.bot.token=", "api.key=test-api-key"})
 class IdempotencyKeyFilterIntegrationTest {
-
-    private LettuceConnectionFactory factory;
-    private StringRedisTemplate redis;
-    private IdempotencyKeyFilter filter;
-    private String namespace;
+    @Value("${local.server.port}") private int port;
+    @Autowired private StringRedisTemplate redis;
     private final Set<String> ownedKeys = new LinkedHashSet<>();
 
-    @BeforeEach
-    void setUp() {
-        String redisHost = System.getenv("TEC_TEST_REDIS_HOST");
-        String redisPort = System.getenv("TEC_TEST_REDIS_PORT");
-        Assumptions.assumeTrue(redisHost != null && !redisHost.isBlank()
-                        && redisPort != null && !redisPort.isBlank(),
-                "Set TEC_TEST_REDIS_HOST and TEC_TEST_REDIS_PORT to opt in to a dedicated test Redis");
+    @DynamicPropertySource
+    static void redisProperties(DynamicPropertyRegistry registry) {
+        registry.add("spring.data.redis.host", () -> requiredEnv("TEC_TEST_REDIS_HOST"));
+        registry.add("spring.data.redis.port", () -> requiredEnv("TEC_TEST_REDIS_PORT"));
+    }
 
-        namespace = UUID.randomUUID().toString().replace("-", "");
-        RedisStandaloneConfiguration redisConfiguration = new RedisStandaloneConfiguration(
-                redisHost, Integer.parseInt(redisPort));
-        factory = new LettuceConnectionFactory(redisConfiguration);
-        factory.afterPropertiesSet();
-        redis = new StringRedisTemplate(factory);
-        redis.afterPropertiesSet();
-        filter = new IdempotencyKeyFilter(redis, true);
+    private static String requiredEnv(String name) {
+        String value = System.getenv(name);
+        if (value == null || value.isBlank()) throw new IllegalStateException(name + " is required");
+        return value;
     }
 
     @AfterEach
-    void tearDown() {
-        if (redis != null && !ownedKeys.isEmpty()) {
-            redis.delete(ownedKeys);
-        }
-        if (factory != null) {
-            factory.destroy();
+    void cleanUp() {
+        if (!ownedKeys.isEmpty()) redis.delete(ownedKeys);
+    }
+
+    private String key() {
+        String key = "integ_" + UUID.randomUUID().toString().replace("-", "");
+        ownedKeys.add(IdempotencyKeyFilter.KEY_PREFIX + "/api/convert:" + key);
+        return key;
+    }
+
+    private HttpResponse<String> convert(String key, boolean valid) throws Exception {
+        String body = "--boundary\r\nContent-Disposition: form-data; name=\"file\"; filename=\"result.json\"\r\n"
+                + "Content-Type: application/json\r\n\r\n" + (valid ? "{\"messages\":[]}" : "{}")
+                + "\r\n--boundary--\r\n";
+        String query = valid ? "" : "?startDate=invalid-date";
+        var request = HttpRequest.newBuilder(URI.create("http://127.0.0.1:" + port + "/api/convert" + query))
+                .timeout(Duration.ofSeconds(20)).header("X-API-Key", "test-api-key")
+                .header("Idempotency-Key", key).header("Content-Type", "multipart/form-data; boundary=boundary")
+                .POST(HttpRequest.BodyPublishers.ofString(body)).build();
+        try (var client = HttpClient.newHttpClient()) {
+            return client.send(request, HttpResponse.BodyHandlers.ofString());
         }
     }
 
     @Test
     void firstRequestPasses() throws Exception {
-        MockHttpServletRequest req = post("/api/convert", key("/api/convert", "first"));
-        MockHttpServletResponse res = new MockHttpServletResponse();
-        MockFilterChain chain = new MockFilterChain();
-
-        filter.doFilterInternal(req, res, chain);
-
-        assertThat(chain.getRequest()).isNotNull();
-        assertThat(res.getStatus()).isEqualTo(200);
+        assertThat(convert(key(), true).statusCode()).isEqualTo(200);
     }
 
     @Test
     void definitiveBadRequestReleasesTheReservationForACorrectedRequest() throws Exception {
-        String key = key("/api/convert", "validation_error");
-        var rejected = new MockHttpServletResponse();
-        filter.doFilterInternal(post("/api/convert", key), rejected,
-                (request, response) -> ((jakarta.servlet.http.HttpServletResponse) response).setStatus(400));
-        assertThat(rejected.getStatus()).isEqualTo(400);
-
-        var retry = new MockHttpServletResponse();
-        filter.doFilterInternal(post("/api/convert", key), retry, new MockFilterChain());
-        assertThat(retry.getStatus()).isEqualTo(200);
+        String key = key();
+        assertThat(convert(key, false).statusCode()).isEqualTo(400);
+        String redisKey = IdempotencyKeyFilter.KEY_PREFIX + "/api/convert:" + key;
+        await().atMost(Duration.ofSeconds(10)).untilAsserted(() ->
+                assertThat(redis.hasKey(redisKey)).isFalse());
+        assertThat(convert(key, true).statusCode()).isEqualTo(200);
     }
 
     @Test
     void duplicateRequestReturns409() throws Exception {
-        String key = key("/api/convert", "duplicate");
-        MockFilterChain chain1 = new MockFilterChain();
-        filter.doFilterInternal(post("/api/convert", key), new MockHttpServletResponse(), chain1);
-        assertThat(chain1.getRequest()).isNotNull();
-
-        MockHttpServletResponse res2 = new MockHttpServletResponse();
-        filter.doFilterInternal(post("/api/convert", key), res2, new MockFilterChain());
-
-        assertThat(res2.getStatus()).isEqualTo(409);
-        assertThat(res2.getContentAsString()).contains("duplicate_request");
-    }
-
-    @Test
-    void sameKeyDifferentUrisAreIndependent() throws Exception {
-        String key = key("/api/convert", "different_uris");
-        String dashboardKey = key("/dashboard/api/me", "different_uris");
-
-        MockFilterChain chain1 = new MockFilterChain();
-        filter.doFilterInternal(post("/api/convert", key), new MockHttpServletResponse(), chain1);
-        assertThat(chain1.getRequest()).isNotNull();
-
-        MockHttpServletResponse res2 = new MockHttpServletResponse();
-        MockFilterChain chain2 = new MockFilterChain();
-        filter.doFilterInternal(post("/dashboard/api/me", dashboardKey), res2, chain2);
-
-        assertThat(chain2.getRequest()).isNotNull();
-        assertThat(res2.getStatus()).isEqualTo(200);
+        String key = key();
+        assertThat(convert(key, true).statusCode()).isEqualTo(200);
+        var duplicate = convert(key, true);
+        assertThat(duplicate.statusCode()).isEqualTo(409);
+        assertThat(duplicate.body()).contains("duplicate_request");
     }
 
     @Test
     void setIfAbsentIsAtomic() throws Exception {
-        String key = key("/api/convert", "atomic");
-        MockFilterChain chain1 = new MockFilterChain();
-        MockFilterChain chain2 = new MockFilterChain();
+        String key = key();
+        var start = new CyclicBarrier(2);
+        try (var pool = Executors.newVirtualThreadPerTaskExecutor()) {
+            java.util.concurrent.Callable<Integer> request = () -> {
+                start.await(10, TimeUnit.SECONDS);
+                return convert(key, true).statusCode();
+            };
+            var first = pool.submit(request);
+            var second = pool.submit(request);
+            assertThat(java.util.List.of(first.get(), second.get())).containsExactlyInAnyOrder(200, 409);
+        }
+    }
 
-        filter.doFilterInternal(post("/api/convert", key), new MockHttpServletResponse(), chain1);
-        MockHttpServletResponse res2 = new MockHttpServletResponse();
-        filter.doFilterInternal(post("/api/convert", key), res2, chain2);
+    @Test
+    void invalidKeyDoesNotReserveRedisEntry() throws Exception {
+        String invalid = key() + "!";
+        String entry = IdempotencyKeyFilter.KEY_PREFIX + "/api/convert:" + invalid;
+        ownedKeys.add(entry);
+        var rejected = convert(invalid, true);
+        assertThat(rejected.statusCode()).isEqualTo(400);
+        assertThat(rejected.body()).contains("invalid_idempotency_key");
+        assertThat(redis.hasKey(entry)).isFalse();
+    }
 
-        assertThat(chain1.getRequest()).isNotNull();
-        assertThat(chain2.getRequest()).isNull();
-        assertThat(res2.getStatus()).isEqualTo(409);
+    @Test
+    void successfulRequestReservesKeyForOneDay() throws Exception {
+        String key = key();
+        long start = System.nanoTime();
+        assertThat(convert(key, true).statusCode()).isEqualTo(200);
+        long remaining = redis.getExpire(IdempotencyKeyFilter.KEY_PREFIX + "/api/convert:" + key, TimeUnit.SECONDS);
+        long elapsed = TimeUnit.NANOSECONDS.toSeconds(System.nanoTime() - start);
+        assertThat(remaining).isBetween(86400L - elapsed - 1, 86400L);
+    }
+}
+
+@SpringBootTest(webEnvironment = SpringBootTest.WebEnvironment.RANDOM_PORT,
+        properties = {"server.address=127.0.0.1", "telegram.bot.token=", "api.key=test-api-key",
+                "api.idempotency.fail-open=false", "spring.data.redis.host=127.0.0.1",
+                "spring.data.redis.connect-timeout=1s", "spring.data.redis.timeout=1s"})
+class IdempotencyKeyFilterUnavailableIntegrationTest {
+    @Value("${local.server.port}") private int port;
+
+    @DynamicPropertySource
+    static void unavailableRedis(DynamicPropertyRegistry registry) throws Exception {
+        try (var socket = new ServerSocket(0)) {
+            int unusedPort = socket.getLocalPort();
+            registry.add("spring.data.redis.port", () -> unusedPort);
+        }
     }
 
     @Test
     void failClosedReturns503WhenRedisDown() throws Exception {
-        LettuceConnectionFactory brokenFactory =
-                new LettuceConnectionFactory("localhost", 19999);
-        brokenFactory.afterPropertiesSet();
-        StringRedisTemplate brokenRedis = new StringRedisTemplate(brokenFactory);
-        IdempotencyKeyFilter failClosed = new IdempotencyKeyFilter(brokenRedis, false);
-
-        MockHttpServletResponse res = new MockHttpServletResponse();
-        failClosed.doFilterInternal(post("/api/convert", "fail_closed_" + UUID.randomUUID().toString().replace("-", "")),
-                res, new MockFilterChain());
-
-        assertThat(res.getStatus()).isEqualTo(503);
-        assertThat(res.getHeader("Retry-After")).isEqualTo("5");
-        assertThat(res.getContentAsString()).contains("idempotency_backend_unavailable");
-
-        brokenFactory.destroy();
+        String key = "fail_closed_" + UUID.randomUUID().toString().replace("-", "");
+        var request = HttpRequest.newBuilder(URI.create("http://127.0.0.1:" + port + "/api/convert"))
+                .timeout(Duration.ofSeconds(20)).header("X-API-Key", "test-api-key")
+                .header("Idempotency-Key", key).POST(HttpRequest.BodyPublishers.noBody()).build();
+        try (var client = HttpClient.newHttpClient()) {
+            var response = client.send(request, HttpResponse.BodyHandlers.ofString());
+            assertThat(response.statusCode()).isEqualTo(503);
+            assertThat(response.headers().firstValue("Retry-After")).contains("5");
+            assertThat(response.body()).contains("idempotency_backend_unavailable");
+        }
     }
+}
 
-    private static MockHttpServletRequest post(String uri, String idempotencyKey) {
-        MockHttpServletRequest req = new MockHttpServletRequest("POST", uri);
-        req.addHeader("Idempotency-Key", idempotencyKey);
-        return req;
-    }
+class IdempotencyKeyFilterUriIntegrationTest {
+    @TempDir Path directory;
 
-    private String key(String uri, String label) {
-        String key = "integ_" + namespace + "_" + label;
-        ownedKeys.add(IdempotencyKeyFilter.KEY_PREFIX + uri + ":" + key);
-        return key;
+    @Test
+    void sameKeyDifferentUrisAreIndependent() throws Exception {
+        try (var server = new IdempotencyHttpHarness(directory, true, false, false)) {
+            String key = server.newKey();
+            assertThat(server.request("POST", "/api/convert", key).statusCode()).isEqualTo(200);
+            assertThat(server.request("POST", "/dashboard/api/me", key).statusCode()).isEqualTo(200);
+            assertThat(server.calls()).isEqualTo(2);
+            assertThat(server.redis.hasKey(server.ownedKey("/api/convert", key))).isTrue();
+            assertThat(server.redis.hasKey(server.ownedKey("/dashboard/api/me", key))).isTrue();
+        }
     }
 }

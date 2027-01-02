@@ -1,17 +1,14 @@
 package com.tcleaner.dashboard;
 
-import com.tcleaner.core.TelegramExporter;
-import com.tcleaner.dashboard.auth.telegram.TelegramAuthService;
-import com.tcleaner.dashboard.auth.telegram.TelegramLoginService;
-import com.tcleaner.dashboard.domain.DashboardRole;
-import com.tcleaner.dashboard.domain.DashboardUser;
-import org.junit.jupiter.api.BeforeEach;
+import com.tcleaner.dashboard.auth.telegram.MiniAppLoginConfig;
+import org.springframework.context.annotation.Import;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.boot.test.context.SpringBootTest;
-import org.springframework.test.context.bean.override.mockito.MockitoBean;
 
 import java.net.URI;
+import java.net.URLEncoder;
+import java.nio.charset.StandardCharsets;
 import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
@@ -19,27 +16,18 @@ import java.util.regex.Pattern;
 import java.util.stream.Collectors;
 
 import static org.assertj.core.api.Assertions.assertThat;
-import static org.mockito.ArgumentMatchers.anyString;
-import static org.mockito.ArgumentMatchers.eq;
-import static org.mockito.Mockito.when;
 
-// MockMvc does not emit the container's JSESSIONID. Exercise real Tomcat behind a loopback TLS proxy.
+// Check the container's JSESSIONID behind a loopback TLS proxy.
 @SpringBootTest(webEnvironment = SpringBootTest.WebEnvironment.RANDOM_PORT, properties = {
-        "server.address=127.0.0.1", "server.forward-headers-strategy=NATIVE",
+        "spring.data.redis.host=${TEC_TEST_REDIS_HOST}",
+        "spring.data.redis.port=${TEC_TEST_REDIS_PORT}",
+        "spring.data.redis.database=13",
+        "server.address=127.0.0.1", "telegram.bot.token=", "server.forward-headers-strategy=NATIVE",
         "server.servlet.session.cookie.path=/dashboard", "server.servlet.session.cookie.same-site=lax"
 })
+@Import(MiniAppLoginConfig.class)
 class TelegramWebFrameTest {
-    @MockitoBean TelegramExporter exporter;
-    @MockitoBean TelegramAuthService auth;
     @Value("${local.server.port}") int port;
-
-    @BeforeEach
-    void owner() {
-        var owner = DashboardUser.builder().telegramId(999L).role(DashboardRole.ADMIN).username("owner").build();
-        var result = new TelegramLoginService.LoginResult(owner, DashboardRole.ADMIN);
-        when(auth.login(eq("synthetic"), anyString(), eq(999L)))
-                .thenReturn(TelegramAuthService.LoginOutcome.ok(result, 999L));
-    }
 
     private HttpRequest.Builder request(String path, String dest) {
         return HttpRequest.newBuilder(URI.create("http://127.0.0.1:" + port + "/dashboard/" + path))
@@ -47,8 +35,9 @@ class TelegramWebFrameTest {
     }
 
     private HttpResponse<Void> login(HttpClient client, String dest) throws Exception {
+        String data = URLEncoder.encode(MiniAppLoginConfig.ownerInitData(), StandardCharsets.UTF_8);
         var post = request("login/telegram", dest).header("Content-Type", "application/x-www-form-urlencoded")
-                .POST(HttpRequest.BodyPublishers.ofString("initData=synthetic")).build();
+                .POST(HttpRequest.BodyPublishers.ofString("initData=" + data)).build();
         var response = client.send(post, HttpResponse.BodyHandlers.discarding());
         assertThat(response.statusCode()).isEqualTo(302);
         assertThat(response.headers().firstValue("Location").orElseThrow()).endsWith("/dashboard/overview");

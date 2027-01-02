@@ -333,34 +333,52 @@ async def test_empty_schedule_network_failure_can_recover(subscription_client, m
     worker.queue_consumer.mark_job_completed.assert_awaited_once()
 
 
-@pytest.mark.asyncio
-async def test_empty_schedule_network_failure_requeues_staging(subscription_client, monkeypatch):
-    import json
+@pytest_asyncio.fixture
+async def recovery_redis():
     import os
-    import uuid
+    from pathlib import Path
+    from tempfile import TemporaryDirectory
     import redis.asyncio as aioredis
-    from queue_consumer import QueueConsumer
+    from .redis_fixture import _server
 
     url = os.environ.get("TEST_RECOVERY_REDIS_URL")
-    if not url:
-        pytest.skip("Set TEST_RECOVERY_REDIS_URL for Redis recovery integration")
+    if url:
+        async with aioredis.from_url(url, decode_responses=True) as client:
+            yield client
+    else:
+        with TemporaryDirectory(prefix="tec-") as directory:
+            async with _server(Path(directory)) as client:
+                yield client
+
+
+@pytest.mark.asyncio
+async def test_empty_schedule_network_failure_requeues_staging(subscription_client, recovery_redis, tmp_path, monkeypatch):
+    import json
+    import uuid
     import queue_consumer
+    from queue_consumer import QueueConsumer
+
+    requests = []
+
+    async def record(request):
+        requests.append((request.method, request.url.path, dict(request.url.params)))
+
+    await subscription_client._http_client.aclose()
+    subscription_client.base_url = "http://localhost"
+    subscription_client._http_client = httpx.AsyncClient(
+        transport=httpx.AsyncHTTPTransport(uds=str(tmp_path / "absent.sock")),
+        event_hooks={"request": [record]},
+    )
     unique = "test_recovery_" + uuid.uuid4().hex
     monkeypatch.setattr(queue_consumer.settings, "REDIS_QUEUE_NAME", unique)
-    redis = aioredis.from_url(url, decode_responses=True)
+    redis = recovery_redis
     consumer = QueueConsumer()
     consumer.redis_client = redis
-    worker = _make_worker()
+    worker = ExportWorker()
     worker.queue_consumer = consumer
     worker.control_redis = redis
     worker.java_client = subscription_client
     job = _make_subscription_job().model_copy(update={"task_id": unique})
-    worker._claim_result_send = AsyncMock(return_value=True)
-    worker._send_unexpected_failure = AsyncMock()
-    worker._record_delivery_failure = AsyncMock()
-    monkeypatch.setattr(subscription_client._http_client, "get", AsyncMock(side_effect=httpx.ConnectError("offline")))
-    notify = AsyncMock(return_value=True)
-    monkeypatch.setattr(subscription_client, "notify_subscription_empty", notify)
     payload = json.dumps(job.model_dump())
     meta = f"staging:meta:{unique}"
     try:
@@ -369,14 +387,18 @@ async def test_empty_schedule_network_failure_requeues_staging(subscription_clie
         await redis.set(meta, json.dumps({"queue": consumer.staging_subscription_name, "payload": payload}))
         assert not await worker._send_completed_result(job, 0, [], {})
         assert consumer.recovery_pending
-        assert not await redis.exists(f"job:delivery-started:{unique}")
-        worker._send_unexpected_failure.assert_not_awaited()
-        worker._record_delivery_failure.assert_not_awaited()
-        notify.assert_not_awaited()
+        assert requests == [("GET", f"/api/internal/scheduled-recaps/{unique}/current",
+                             {"owner": str(job.user_id), "subscriptionId": str(job.subscription_id)})]
+        assert not await redis.exists(*(f"job:{state}:{unique}" for state in
+                                        ("delivery-started", "sending", "failed", "completed")))
+        assert await redis.lrange(consumer.staging_subscription_name, 0, -1) == [payload]
         assert await consumer.recover_staging_jobs() == 1
         assert await redis.lpop(consumer.subscription_queue_name) == payload
+        assert await redis.llen(consumer.subscription_queue_name) == 0
+        assert await redis.llen(consumer.staging_subscription_name) == 0
     finally:
+        await worker.clear_heartbeat(unique)
+        await worker.clear_active_processing_job(unique)
         await redis.delete(meta, consumer.staging_subscription_name, consumer.subscription_queue_name,
-                           f"staging:recovery-attempts:{unique}")
+                           f"staging:recovery-attempts:{unique}", f"job:processing:{unique}")
         await redis.srem("staging:jobs", unique)
-        await redis.aclose()

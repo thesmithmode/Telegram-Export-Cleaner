@@ -54,7 +54,6 @@ from queue_consumer import (
     create_queue_consumer,
 )
 from redis_ops import RedisKeys, RedisOps
-from worker_status import publish_worker_status
 from java_client import (
     JavaBotClient, ScheduleCancelled, ProgressTracker, _safe_err, create_java_client,
     is_interactive_export_task, on_document_confirmed,
@@ -65,6 +64,7 @@ from scheduled_delivery import DeliveryCheckUnavailable
 from models import ExportRequest, ExportedMessage, SendResponsePayload
 from linked_workspace import current_export_workspace, export_workspace_scope
 from cache_stats import build_snapshot, publish_snapshot
+from worker_loop import run_ready_loop, wait_for_job_or_watchdog
 
 logging.basicConfig(
     level=getattr(logging, settings.LOG_LEVEL),
@@ -73,7 +73,11 @@ logging.basicConfig(
 
 logger = logging.getLogger(__name__)
 
+
 _MAX_MESSAGE_ID = 2 ** 62  # верхняя граница диапазона сообщений Telegram (всё включительно)
+
+
+_DEFERRED_EXPORT = object()
 
 
 class _JsonlMessageIterator:
@@ -475,6 +479,23 @@ class ExportWorker:
         )
         return bool(claimed)
 
+    async def _begin_result_delivery(self, job: ExportRequest, claimed: bool) -> None:
+        if not claimed:
+            if await self.is_cancelled(job.task_id):
+                raise ExportCancelled("cancelled before Telegram delivery")
+            raise RuntimeError(f"Could not claim result-send stage for {job.task_id}")
+        if not self.control_redis:
+            return
+        # Staging metadata must outlive the delivery fence for recovery.
+        await self.control_redis.expire(
+            f"staging:meta:{job.task_id}", self._DELIVERY_STARTED_TTL_SECONDS
+        )
+        await self.control_redis.set(
+            f"job:delivery-started:{job.task_id}", job.task_id,
+            ex=self._DELIVERY_STARTED_TTL_SECONDS,
+        )
+        await self.heartbeat(job.task_id, stage="send")
+
     async def _keep_result_send_claim_alive(self, task_id: str) -> None:
         """Renew ownership during conversion, recap and upload, without faking progress."""
         marker_key = f"job:sending:{task_id}"
@@ -661,12 +682,11 @@ class ExportWorker:
     _PSUTIL_CACHE_TTL_SECONDS: float = 5.0
 
     @staticmethod
-    def _read_cgroup_memory() -> Optional[tuple[int, int]]:
+    def _read_cgroup_memory(root: Path = Path("/sys/fs/cgroup")) -> Optional[tuple[int, int]]:
         """Return (usage, limit) for cgroup v2/v1, or None outside a limited cgroup."""
         candidates = (
-            (Path("/sys/fs/cgroup/memory.current"), Path("/sys/fs/cgroup/memory.max")),
-            (Path("/sys/fs/cgroup/memory/memory.usage_in_bytes"),
-             Path("/sys/fs/cgroup/memory/memory.limit_in_bytes")),
+            (root / "memory.current", root / "memory.max"),
+            (root / "memory/memory.usage_in_bytes", root / "memory/memory.limit_in_bytes"),
         )
         for usage_path, limit_path in candidates:
             try:
@@ -1332,23 +1352,8 @@ class ExportWorker:
             await self.heartbeat(job.task_id, stage="convert")
 
         async def before_delivery() -> None:
-            if not await self._claim_result_send(job):
-                if await self.is_cancelled(job.task_id):
-                    raise ExportCancelled("cancelled before Telegram delivery")
-                raise RuntimeError(f"Could not claim result-send stage for {job.task_id}")
-            if not self.control_redis:
-                return
-            # Once delivery can start, recovery must never automatically resend.
-            # Give staging metadata the same lifetime first: missing or expiring
-            # metadata routes to review even after the delivery marker expires.
-            await self.control_redis.expire(
-                f"staging:meta:{job.task_id}", self._DELIVERY_STARTED_TTL_SECONDS
-            )
-            await self.control_redis.set(
-                f"job:delivery-started:{job.task_id}", job.task_id,
-                ex=self._DELIVERY_STARTED_TTL_SECONDS,
-            )
-            await self.heartbeat(job.task_id, stage="send")
+            claimed = await self._claim_result_send(job)
+            await self._begin_result_delivery(job, claimed)
 
         async def confirm_document(size: int) -> None:
             nonlocal receipt
@@ -1776,6 +1781,31 @@ class ExportWorker:
                     resume_before = cursor
                     params.update(offset_id=cursor, limit=remaining)
 
+    async def _resolve_export(self, job: ExportRequest, request):
+        try:
+            return await request
+        except _ExportCancellationDeferred:
+            logger.warning(
+                "Count request for export %s is still stopping; cancellation finalization is deferred",
+                job.task_id,
+            )
+            return _DEFERRED_EXPORT
+
+    async def _finish_export(self, job: ExportRequest, export_result, chat_info) -> bool:
+        if export_result is None:
+            if await self.is_cancelled(job.task_id):
+                await self._finalize_cancelled_job(job)
+            else:
+                await self._cleanup_job(job)
+            return True
+        msg_count, messages_for_send = export_result
+        try:
+            await self._send_completed_result(job, msg_count, messages_for_send, chat_info)
+        finally:
+            if isinstance(messages_for_send, _JsonlMessageIterator):
+                await messages_for_send.aclose()
+        return True
+
     async def _process_job(self, job: ExportRequest) -> bool:
         try:
             logger.info(f"📝 Processing job {job.task_id} (chat {job.chat_id})")
@@ -1805,21 +1835,13 @@ class ExportWorker:
                             await scope.enter_async_context(
                                 self.message_cache.protect_export(job.chat_id, job.effective_topic_id)
                             )
-                        export_result = await self._run_cache_aware_export(job, topic_name)
-                        if export_result is None:
-                            if await self.is_cancelled(job.task_id):
-                                await self._finalize_cancelled_job(job)
-                            else:
-                                await self._cleanup_job(job)
+                        export_result = await self._resolve_export(
+                            job, self._run_cache_aware_export(job, topic_name),
+                        )
+                        if export_result is _DEFERRED_EXPORT:
                             return True
-                        msg_count, messages_for_send = export_result
-                        try:
-                            sending = True
-                            await self._send_completed_result(job, msg_count, messages_for_send, chat_info)
-                        finally:
-                            if isinstance(messages_for_send, _JsonlMessageIterator):
-                                await messages_for_send.aclose()
-                        return True
+                        sending = export_result is not None
+                        return await self._finish_export(job, export_result, chat_info)
 
                 except _ReadStopped as stopped:
                     if stopped.wait_ms:
@@ -2652,11 +2674,11 @@ class ExportWorker:
         token = self._current.set(_JobState(request=job, ready=ready))
         try:
             with measure_export(job):
-                await self._execute_job(job)
+                await self._execute_job(job, self.process_job(job))
         finally:
             self._current.reset(token)
 
-    async def _execute_job(self, job: ExportRequest) -> None:
+    async def _execute_job(self, job: ExportRequest, operation: Awaitable) -> None:
         started = time.monotonic()
         state = {
             "task_id": job.task_id,
@@ -2673,16 +2695,12 @@ class ExportWorker:
         }
         self._job.timeout = state
         with history_refetch_budget():
-            process_task = asyncio.create_task(self.process_job(job), name=f"export-{job.task_id}")
+            process_task = asyncio.ensure_future(operation)
+            if isinstance(process_task, asyncio.Task):
+                process_task.set_name(f"export-{job.task_id}")
         watchdog_task = asyncio.create_task(self._job_timeout_watchdog(state))
         try:
-            done, _ = await asyncio.wait(
-                {process_task, watchdog_task}, return_when=asyncio.FIRST_COMPLETED
-            )
-            if process_task in done:
-                await process_task
-            else:
-                await watchdog_task
+            await wait_for_job_or_watchdog(process_task, watchdog_task)
         except TimeoutError:
             if state["timeout_reason"] is None:
                 raise
@@ -2725,37 +2743,6 @@ class ExportWorker:
 
     _LIVENESS_FILE = Path("/tmp/tec-worker-heartbeat")
 
-    async def _publish_liveness(self) -> None:
-        while self.running:
-            if self.session_invalid:
-                self._LIVENESS_FILE.unlink(missing_ok=True)
-                await self._redis_ops.safe_set("worker:session_invalid", "1", ex=60)
-            else:
-                self._LIVENESS_FILE.touch()
-            await publish_worker_status(self.control_redis, self.router, self.telegram_client, self.session_invalid)
-            await asyncio.sleep(10)
-
-    async def _check_queue_memory(self) -> None:
-        if self.control_redis is None:
-            return
-        try:
-            stats = await self.control_redis.info("memory")
-            used = int(stats.get("used_memory", 0))
-            limit = int(stats.get("maxmemory", 0))
-            if limit > 0 and used >= limit * 0.8:
-                logger.warning("Redis queue memory pressure: %d of %d bytes", used, limit)
-        except Exception:
-            logger.debug("Could not read Redis memory usage", exc_info=True)
-
-    async def _renew_waiting_leases(self) -> None:
-        while self.running:
-            await asyncio.sleep(60)
-            try:
-                await self.queue_consumer.renew_waiting_export_leases()
-            except Exception:
-                logger.warning("Could not renew queued export leases", exc_info=True)
-            await self._check_queue_memory()
-
     async def run(self):
         self._LIVENESS_FILE.unlink(missing_ok=True)
         try:
@@ -2772,141 +2759,7 @@ class ExportWorker:
                 sys.exit(1)
             return
 
-        self.running = True
-        logger.info("🔄 Worker ready, waiting for jobs...")
-
-        if self.message_cache and self.message_cache.enabled and self.control_redis:
-            self._cache_stats_task = asyncio.create_task(self._cache_stats_loop())
-
-        consecutive_errors = 0
-        queue_update = None
-        max_consecutive_errors = int(getattr(settings, "MAIN_LOOP_MAX_CONSECUTIVE_ERRORS", 10))
-        liveness = asyncio.create_task(self._publish_liveness(), name="worker-liveness")
-        waiting_leases = asyncio.create_task(self._renew_waiting_leases(), name="queued-export-leases")
-        review_queue = asyncio.create_task(self._review_recovery_queue(), name="recovery-review")
-        scheduled_acks = asyncio.create_task(self._retry_scheduled_acks(), name="scheduled-ack-retry")
-        retirement = asyncio.create_task(self._retire_scheduled_deliveries(), name="scheduled-retirement")
-        idle_delay = 0.25
-        # There is still one MTProto reader. After its last RPC an export
-        # can hand off conversion/upload, or wait separately for a recap.
-        active: dict[asyncio.Task, ExportRequest] = {}
-
-        try:
-            while self.running:
-                try:
-                    for done in tuple(active):
-                        if done.done():
-                            del active[done]
-                            done.result()
-                            # Admission or handoff alone cannot prove that the
-                            # job ran successfully. Preserve the circuit breaker.
-                            consecutive_errors = 0
-
-                    scheduled = any(getattr(item, "source", None) == "subscription" for item in active.values())
-                    # Recovery scans all staging lists. Only run it when every
-                    # live owner has left, even after an uncertain queue claim.
-                    if active and (
-                        len(active) - int(scheduled) >= 2 or self.session_invalid
-                        or self._pending_deliveries or self.queue_consumer.recovery_pending is True
-                    ):
-                        await asyncio.wait(active, return_when=asyncio.FIRST_COMPLETED)
-                        continue
-
-                    if self._pending_deliveries and time.monotonic() >= self._next_delivery_retry:
-                        self._next_delivery_retry = time.monotonic() + 5.0
-                        await self._resume_confirmed_deliveries()
-
-                    if self.session_invalid:
-                        await asyncio.sleep(30)
-                        continue
-
-                    # Never recover a journalled job as unclaimed work while
-                    # its terminal result is waiting for Redis.
-                    if self._pending_deliveries and self.queue_consumer.recovery_pending is True:
-                        await asyncio.sleep(1)
-                        continue
-
-                    if self.router:
-                        self.router.rewarm()
-                        _, _, wait = await self.router.status()
-                        if wait:
-                            await asyncio.sleep(min(2, wait / 1000))
-                            continue
-                    if scheduled:
-                        job = await self.queue_consumer.get_job(interactive_only=True)
-                    else:
-                        job = await self.queue_consumer.get_job()
-                    if not self.running:
-                        break
-
-                    if job:
-                        idle_delay = 0.25
-                        if queue_update and not queue_update.done():
-                            self._queue_position_latest_job = job
-                        else:
-                            queue_update = asyncio.create_task(self._update_all_queue_positions(job))
-                        ready = asyncio.Event()
-                        task = asyncio.create_task(
-                            self._process_job_with_deadline(job, ready=ready),
-                            name=f"pipeline-{job.task_id}",
-                        )
-                        active[task] = job
-                        task.add_done_callback(lambda _, gate=ready: gate.set())
-                        await ready.wait()
-                    else:
-                        if not active and self.message_cache and time.monotonic() >= self._next_idle_cache_reclaim:
-                            self._next_idle_cache_reclaim = time.monotonic() + 30.0
-                            await self.message_cache.reclaim_idle_pages()
-                        if active:
-                            await asyncio.wait(active, timeout=idle_delay, return_when=asyncio.FIRST_COMPLETED)
-                        else:
-                            await asyncio.sleep(idle_delay)
-                            consecutive_errors = 0
-                        idle_delay = min(1.0, idle_delay * 2)
-
-                except KeyboardInterrupt:
-                    logger.info("Worker interrupted")
-                    break
-
-                except Exception as e:
-                    consecutive_errors += 1
-                    logger.error(
-                        f"Error in main loop ({consecutive_errors}/{max_consecutive_errors}): {e}",
-                        exc_info=True,
-                    )
-                    if consecutive_errors >= max_consecutive_errors:
-                        logger.critical(
-                            "main loop: %d consecutive errors → hard exit, "
-                            "supervisor (Docker restart policy) перезапустит контейнер",
-                            consecutive_errors,
-                        )
-                        sys.exit(1)
-                    backoff = min(60.0, 2.0 ** consecutive_errors)
-                    await asyncio.sleep(backoff)
-
-            # SIGTERM allows short exports to finish. Keep this wait inside
-            # the cancellation boundary so the shutdown timer can interrupt
-            # it without skipping the cleanup of clients and background tasks.
-            if active and not self.running:
-                await asyncio.wait(active)
-        except asyncio.CancelledError:
-            logger.info("Worker cancelled")
-        finally:
-            if active:
-                for task in active:
-                    task.cancel()
-                await asyncio.gather(*active, return_exceptions=True)
-            liveness.cancel()
-            waiting_leases.cancel()
-            review_queue.cancel()
-            scheduled_acks.cancel()
-            retirement.cancel()
-            await asyncio.gather(liveness, waiting_leases, review_queue, scheduled_acks, retirement, return_exceptions=True)
-            self._LIVENESS_FILE.unlink(missing_ok=True)
-            if queue_update:
-                queue_update.cancel()
-                await asyncio.gather(queue_update, return_exceptions=True)
-            await self.cleanup()
+        await run_ready_loop(self)
 
     async def _retire_scheduled_deliveries(self) -> None:
         while self.running:

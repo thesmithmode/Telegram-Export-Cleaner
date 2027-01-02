@@ -6,29 +6,20 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.jdbc.datasource.DataSourceTransactionManager;
-import org.springframework.jdbc.datasource.DriverManagerDataSource;
 import org.springframework.transaction.support.TransactionTemplate;
 import static org.junit.jupiter.api.Assertions.*;
-import static org.mockito.Mockito.*;
 
 class MassCompensationServiceTest {
     @TempDir Path temp;
+    CompensationDatabase source;
     JdbcTemplate db;
     MassCompensationService service;
     TransactionTemplate tx;
     private static final long DAY = 86400;
     @BeforeEach void setup() {
-        var source = new DriverManagerDataSource("jdbc:sqlite:" + temp.resolve("test.db"));
+        source = new CompensationDatabase(temp);
         db = new JdbcTemplate(source);
         tx = new TransactionTemplate(new DataSourceTransactionManager(source));
-        db.execute("CREATE TABLE export_premium(owner INTEGER PRIMARY KEY)");
-        db.execute("CREATE TABLE bot_users(bot_user_id INTEGER PRIMARY KEY, username TEXT)");
-        db.execute("CREATE TABLE recap_orders(id TEXT PRIMARY KEY,owner INTEGER,created INTEGER,expires INTEGER,quota INTEGER,contract_charge TEXT,charge TEXT,refunded INTEGER)");
-        db.execute("CREATE TABLE recap_checkouts(first_charge TEXT,replaces_charge TEXT,owner INTEGER)");
-        db.execute("CREATE TABLE recap_adjustments(order_id TEXT,refunded INTEGER NOT NULL DEFAULT 0)");
-        db.execute("CREATE TABLE recap_grants(id TEXT PRIMARY KEY,owner INTEGER,expires INTEGER,quota INTEGER,remaining INTEGER,plan_id TEXT,revoked INTEGER,full_history INTEGER)");
-        db.execute("CREATE TABLE recap_compensation_incidents(id TEXT PRIMARY KEY,starts INTEGER,ends INTEGER,actor TEXT)");
-        db.execute("CREATE TABLE recap_compensation_awards(incident_id TEXT,owner INTEGER,grant_id TEXT,amount INTEGER,created INTEGER,PRIMARY KEY(incident_id,owner))");
         service = new MassCompensationService(db);
     }
     void order(String id, long owner, long start, long end, int quota, String contract) {
@@ -37,11 +28,10 @@ class MassCompensationServiceTest {
     @Test void previewDoesNotQueryReplacementHistorySeparatelyForEachOwner() throws Exception {
         long start = 1_600_000_000L;
         for (int i = 1; i <= 20; i++) order("paid" + i, i, start, start + 30 * DAY, 320, "paid" + i);
-        var source = spy(db.getDataSource());
-        var preview = new MassCompensationService(new JdbcTemplate(source))
-                .preview(new MassCompensationService.Request("incident", start, start + DAY));
+        int before = source.connections();
+        var preview = service.preview(new MassCompensationService.Request("incident", start, start + DAY));
         assertEquals(20, preview.awards().size());
-        verify(source, atMost(4)).getConnection();
+        assertTrue(source.connections() - before <= 4);
     }
     @Test void replacementAndIdempotentIssue() {
         long start = 1_600_000_000L;
@@ -169,7 +159,6 @@ class MassCompensationServiceTest {
         assertEquals(43, service.preview(new MassCompensationService.Request("incident", start, start + 2 * DAY)).awards().get(0).amount());
     }
     @Test void historyReportsIssuedTotals() {
-        db.execute("ALTER TABLE recap_compensation_incidents ADD COLUMN created INTEGER DEFAULT 100");
         long start = 1_600_000_000L;
         order("paid", 1, start, start + 30 * DAY, 320, "paid");
         var request = new MassCompensationService.Request("incident", start, start + 2 * DAY);

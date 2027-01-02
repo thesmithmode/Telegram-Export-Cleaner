@@ -4,7 +4,7 @@
 import json
 import time
 import pytest
-from unittest.mock import AsyncMock
+from .redis_fixture import redis_client
 
 from message_cache import MessageCache
 from cache_stats import (
@@ -190,18 +190,14 @@ class TestSerialization:
         assert "generated_at" in parsed
 
     @pytest.mark.asyncio
-    async def test_publish_snapshot_writes_to_redis_with_ttl(self, cache):
-        redis_mock = AsyncMock()
+    async def test_publish_snapshot_writes_to_redis_with_ttl(self, cache, redis_client):
         snap = await build_snapshot(cache)
-
-        await publish_snapshot(redis_mock, snap)
-
-        redis_mock.set.assert_awaited_once()
-        call_args = redis_mock.set.await_args
-        assert call_args.args[0] == REDIS_SNAPSHOT_KEY
-        assert call_args.kwargs.get("ex") == REDIS_SNAPSHOT_TTL
-        # значение — валидный JSON
-        json.loads(call_args.args[1])
+        await publish_snapshot(redis_client, snap)
+        assert json.loads(await redis_client.get(REDIS_SNAPSHOT_KEY)) == json.loads(snap.to_json())
+        assert 0 < await redis_client.ttl(REDIS_SNAPSHOT_KEY) <= REDIS_SNAPSHOT_TTL
+        args = redis_client.only_command("SET")
+        assert args[0] == REDIS_SNAPSHOT_KEY
+        assert args[-2:] == ("EX", REDIS_SNAPSHOT_TTL)
 
     def test_redis_ttl_is_five_minutes(self):
         assert REDIS_SNAPSHOT_TTL == 300
@@ -211,12 +207,10 @@ class TestSerialization:
 
 
 @pytest.mark.parametrize("pool_size", [0, 1])
-async def test_dashboard_never_counts_provisional_cache_rows(tmp_path, monkeypatch, pool_size):
+async def test_dashboard_never_counts_provisional_cache_rows(tmp_path, pool_size):
     import asyncio
-    from message_cache import settings
-
-    monkeypatch.setattr(settings, "CACHE_READ_POOL_SIZE", pool_size)
     c = MessageCache(db_path=str(tmp_path / "data.db"))
+    c._read_pool_size = pool_size
     await c.initialize()
     read_started = asyncio.Event()
     async def read():
@@ -241,27 +235,50 @@ async def test_dashboard_never_counts_provisional_cache_rows(tmp_path, monkeypat
         await c.close()
 
 
-async def test_chart_rows_and_totals_share_one_snapshot_while_another_connection_commits(cache, monkeypatch):
-    import aiosqlite
+async def test_chart_rows_and_totals_share_one_snapshot_while_another_connection_commits(tmp_path):
+    import sqlite3
 
-    await _insert_meta(cache, 7, 0, 2, 100, 1)
-    async with aiosqlite.connect(cache.db_path) as writer:
-        injected = False
-        original_close = aiosqlite.Cursor.close
+    cache = MessageCache(db_path=str(tmp_path / "snapshot.db"))
+    cache._read_pool_size = 0
+    await cache.initialize()
+    try:
+        await _insert_meta(cache, 7, 0, 2, 100, 1)
+        started = False
+        steps = 0
+        committed = False
+        errors = []
 
-        async def commit_after_first_read(cursor):
-            nonlocal injected
-            await original_close(cursor)
-            if not injected:
-                injected = True
-                await writer.execute("UPDATE chat_meta SET msg_count=30, size_bytes=300 WHERE chat_id=7")
-                await writer.commit()
+        def trace(sql):
+            nonlocal started
+            if "WITH largest AS" in sql:
+                started = True
 
-        monkeypatch.setattr(aiosqlite.Cursor, "close", commit_after_first_read)
-        before = await build_snapshot(cache)
-        assert injected
+        def progress():
+            nonlocal steps, committed
+            if started and not committed and not errors:
+                steps += 1
+                if steps == 100:
+                    try:
+                        with sqlite3.connect(cache.db_path) as writer:
+                            writer.execute("UPDATE chat_meta SET msg_count=30, size_bytes=300 WHERE chat_id=7")
+                        committed = True
+                    except Exception as exc:
+                        errors.append(exc)
+            return 0
+
+        await cache._db.set_trace_callback(trace)
+        await cache._db.set_progress_handler(progress, 1)
+        try:
+            before = await build_snapshot(cache)
+        finally:
+            await cache._db.set_progress_handler(None, 0)
+            await cache._db.set_trace_callback(None)
+        assert not errors
+        assert committed
         after = await build_snapshot(cache)
         for snapshot, messages, size in [(before, 2, 100), (after, 30, 300)]:
             assert (snapshot.total_messages, snapshot.used_bytes) == (messages, size)
             assert [(r.msg_count, r.size_bytes, r.pct) for r in snapshot.top_chats] == [(messages, size, 100.0)]
             assert sum(b["size_bytes"] for b in snapshot.heatmap.values()) == size
+    finally:
+        await cache.close()

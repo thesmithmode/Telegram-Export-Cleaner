@@ -1,14 +1,13 @@
 package com.tcleaner.dashboard.domain;
 
-import com.tcleaner.core.TelegramExporter;
 import com.tcleaner.dashboard.repository.BotUserRepository;
 import com.tcleaner.dashboard.repository.ChatRepository;
 import com.tcleaner.dashboard.repository.ExportEventRepository;
+import jakarta.persistence.EntityManager;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
-import org.springframework.test.context.bean.override.mockito.MockitoBean;
 import org.springframework.transaction.annotation.Transactional;
 
 import java.time.Instant;
@@ -26,6 +25,9 @@ import static org.assertj.core.api.Assertions.assertThat;
 class ExportEventRepositoryTest {
 
     @Autowired
+    private EntityManager entityManager;
+
+    @Autowired
     private ExportEventRepository events;
 
     @Autowired
@@ -33,9 +35,6 @@ class ExportEventRepositoryTest {
 
     @Autowired
     private ChatRepository chats;
-
-    @MockitoBean
-    private TelegramExporter mockExporter;
 
     @Test
     @DisplayName("save → findByTaskId возвращает ту же сущность с корректным enum-mapping")
@@ -56,6 +55,9 @@ class ExportEventRepositoryTest {
                 .createdAt(now)
                 .updatedAt(now)
                 .build());
+
+        entityManager.flush();
+        entityManager.clear();
 
         ExportEvent found = events.findByTaskId("task-abc").orElseThrow();
 

@@ -196,26 +196,16 @@ class TestMainCleanupErrorSwallow:
         assert worker._cache_stats_task is None
 
     async def test_cleanup_cache_task_cancelled_silent(self):
-        """_cache_stats_task поднимает CancelledError на await — silent."""
+        """Cleanup cancels and waits for the pending cache task."""
         from main import ExportWorker
 
-        worker = ExportWorker.__new__(ExportWorker)
+        worker = ExportWorker()
         worker.running = True
-        worker.jobs_processed = 0
-        worker.jobs_failed = 0
-        worker._pending_cancel_finalizations = {}
-        worker._cancel_finalization_retry_task = None
-
-        async def _sleeper():
-            await asyncio.sleep(100)
-        worker._cache_stats_task = asyncio.create_task(_sleeper())
+        task = asyncio.create_task(asyncio.Queue().get())
+        worker._cache_stats_task = task
         await asyncio.sleep(0)
 
-        worker.telegram_client = None
-        worker.queue_consumer = None
-        worker.java_client = None
-        worker.message_cache = None
-        worker.control_redis = None
-
         await worker.cleanup()
+        assert task.cancelled()
         assert worker._cache_stats_task is None
+        assert not worker.running

@@ -4,23 +4,35 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.MethodSource;
-import org.springframework.data.redis.RedisConnectionFailureException;
+import com.tcleaner.dashboard.DashboardHttpTest;
+import org.junit.jupiter.api.AfterEach;
+import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.data.redis.connection.lettuce.LettuceConnectionFactory;
 import org.springframework.data.redis.core.StringRedisTemplate;
-import org.springframework.data.redis.core.ValueOperations;
 
+import java.net.InetSocketAddress;
+import java.net.Socket;
 import java.time.Instant;
 import java.util.stream.Stream;
 
 import static org.assertj.core.api.Assertions.assertThat;
-import static org.mockito.Mockito.mock;
-import static org.mockito.Mockito.when;
 
+@DashboardHttpTest
 class SystemHealthControllerTest {
     private static final String KEY = "worker:status:snapshot";
-    private final StringRedisTemplate redis = mock(StringRedisTemplate.class);
-    @SuppressWarnings("unchecked")
-    private final ValueOperations<String, String> values = mock(ValueOperations.class);
-    private final SystemHealthController controller = new SystemHealthController(redis);
+    @Autowired private StringRedisTemplate redis;
+    @Autowired private SystemHealthController controller;
+
+    @AfterEach
+    void cleanup() {
+        redis.delete(KEY);
+    }
+
+    private SystemHealthController.Health read(String data) {
+        if (data == null) redis.delete(KEY);
+        else redis.opsForValue().set(KEY, data);
+        return controller.health();
+    }
 
     private static String snapshot(long when, String primary, String fallback, int wait) {
         return """
@@ -48,24 +60,16 @@ class SystemHealthControllerTest {
     @MethodSource("corruptSnapshots")
     void corruptTelemetryCannotMasqueradeAsHealthyZeroValues(String invalid) {
         long now = Instant.now().getEpochSecond();
-        when(redis.opsForValue()).thenReturn(values);
-        when(values.get(KEY)).thenReturn(invalid, snapshot(now, "active", "ready", 0));
-
-        assertThat(controller.health()).isEqualTo(
+        assertThat(read(invalid)).isEqualTo(
                 new SystemHealthController.Health(false, 0, "unknown", "unknown", 0, 0, false));
-        assertThat(controller.health()).isEqualTo(
+        assertThat(read(snapshot(now, "active", "ready", 0))).isEqualTo(
                 new SystemHealthController.Health(true, now, "active", "ready", 0, 0, false));
     }
 
     @Test
     void preservesAccountStatesWithoutExposingAnySessionDetails() throws Exception {
         long now = Instant.now().getEpochSecond();
-        when(redis.opsForValue()).thenReturn(values);
-        when(values.get(KEY)).thenReturn(snapshot(now, "waiting", "active", 46),
-                snapshot(now, "active", "ready", 0), snapshot(now, "active", "disabled", 0),
-                snapshot(now, "active", "invalid", 0), snapshot(now, "invalid", "reconnecting", 0),
-                snapshot(now, "offline", "waiting", 0).replace("false", "true"));
-        var current = controller.health();
+        var current = read(snapshot(now, "waiting", "active", 46));
         assertThat(current.available()).isTrue();
         assertThat(current.generatedAt()).isEqualTo(now);
         assertThat(current.primary()).isEqualTo("waiting");
@@ -73,27 +77,40 @@ class SystemHealthControllerTest {
         assertThat(current.fallback()).isEqualTo("active");
         assertThat(current.maintenance()).isFalse();
         assertThat(new ObjectMapper().valueToTree(current).size()).isEqualTo(7);
-        assertThat(controller.health().fallback()).isEqualTo("ready");
-        assertThat(controller.health().fallback()).isEqualTo("disabled");
-        assertThat(controller.health().fallback()).isEqualTo("invalid");
-        assertThat(controller.health().primary()).isEqualTo("invalid");
-        assertThat(controller.health().maintenance()).isTrue();
+        assertThat(read(snapshot(now, "active", "ready", 0)).fallback()).isEqualTo("ready");
+        assertThat(read(snapshot(now, "active", "disabled", 0)).fallback()).isEqualTo("disabled");
+        assertThat(read(snapshot(now, "active", "invalid", 0)).fallback()).isEqualTo("invalid");
+        assertThat(read(snapshot(now, "invalid", "reconnecting", 0)).primary()).isEqualTo("invalid");
+        assertThat(read(snapshot(now, "offline", "waiting", 0).replace("false", "true")).maintenance()).isTrue();
     }
 
     @Test
     void missingExpiredOrInvalidTelemetryNeverReportsAHealthyAccount() {
         long now = Instant.now().getEpochSecond();
-        when(redis.opsForValue()).thenReturn(values);
         for (var invalid : new String[]{null, "not JSON", "null", "{}", "x".repeat(1025),
                 "{\"generatedAt\":" + now + ",\"fallback\":\"ready\"}",
                 "{\"generatedAt\":" + now + ",\"primary\":\"active\"}",
                 snapshot(now - 40, "active", "ready", 0), snapshot(now + 180, "active", "ready", 0),
                 snapshot(now, "not-an-account-state", "ready", 0), snapshot(now, "active", "private", 0),
                 snapshot(now, "active", "ready", -1), snapshot(now, "active", "ready", 0).replace("fallbackWait\":0", "fallbackWait\":-1")}) {
-            when(values.get(KEY)).thenReturn(invalid);
-            assertThat(controller.health().available()).isFalse();
+            assertThat(read(invalid).available()).isFalse();
         }
-        when(values.get(KEY)).thenThrow(new RedisConnectionFailureException("synthetic"));
-        assertThat(controller.health().available()).isFalse();
+    }
+
+    @Test
+    void redisUnavailableNeverReportsHealthy() throws Exception {
+        // Reserve a loopback port without listening for Redis connections.
+        try (var port = new Socket()) {
+            port.bind(new InetSocketAddress("127.0.0.1", 0));
+            var factory = new LettuceConnectionFactory("127.0.0.1", port.getLocalPort());
+            factory.afterPropertiesSet();
+            try {
+                var isolated = new StringRedisTemplate(factory);
+                assertThat(new SystemHealthController(isolated).health()).isEqualTo(
+                        new SystemHealthController.Health(false, 0, "unknown", "unknown", 0, 0, false));
+            } finally {
+                factory.destroy();
+            }
+        }
     }
 }

@@ -1,13 +1,109 @@
 
+import asyncio
 import os
 import json
 import tempfile
+import socket
+import shutil
+from main import _JsonlMessageIterator
+from tests.telegram_requests import delivery, form, methods, observe_requests, parts, telegram_offline
+from tests.java_fixture import java_api, real_java_service
+from tests.worker_settings import worker_settings
+from pathlib import Path
+import httpx
 import pytest
 from unittest.mock import AsyncMock, patch, MagicMock
 
 import java_client
 from models import ExportedMessage, MessageEntity, SendResponsePayload
 from java_client import JavaBotClient, ProgressTracker, _safe_err
+
+
+@pytest.mark.parametrize("chunks, payload", [
+    ([b"hello\n##", b"OK##"], b"hello"),
+    ([b"\n", b"##O", b"K##"], b""),
+    ([b"\n##OK##inside", b"\n##OK##"], b"\n##OK##inside"),
+    (["Привет".encode(), b"\n##OK##"], "Привет".encode()),
+])
+def test_convert_chunk_split_preserves_payload_and_terminal_marker(chunks, payload):
+    tail = b""
+    written = b""
+    for chunk in chunks:
+        data, tail = java_client._split_convert_chunk(tail, chunk)
+        written += data
+    assert written == payload
+    assert tail == java_client._CONVERT_SENTINEL
+
+
+def test_convert_chunk_split_does_not_invent_missing_marker():
+    data, tail = java_client._split_convert_chunk(b"", b"partial response")
+    assert data + tail == b"partial response"
+    assert tail != java_client._CONVERT_SENTINEL
+
+
+@pytest.mark.asyncio
+async def test_real_java_conversion_filters_messages_and_consumes_sentinel(real_java_service, tmp_path, monkeypatch):
+    base_url, key, _ = real_java_service
+    monkeypatch.setattr(java_client.settings, "JAVA_API_BASE_URL", base_url)
+    monkeypatch.setattr(java_client.settings, "JAVA_API_KEY", key)
+    monkeypatch.setattr(java_client.settings, "EXPORT_TEMP_DIR", str(tmp_path))
+    client = JavaBotClient(max_retries=0)
+    try:
+        messages = [
+            ExportedMessage(id=1, type="message", date="2025-01-01T10:00:00", text="needle first"),
+            ExportedMessage(id=2, type="message", date="2025-01-01T10:01:00", text="discard this"),
+            ExportedMessage(id=3, type="message", date="2025-01-01T10:02:00", text="needle last"),
+        ]
+        source = await client._stream_to_temp_json(messages, count=3)
+        result = await client._upload_file_to_java(source, keywords="needle", task_id="real-java-test")
+        assert result is not None
+        text = Path(result).read_text(encoding="utf-8")
+        assert "needle first" in text and "needle last" in text
+        assert text.index("needle first") < text.index("needle last")
+        assert "discard this" not in text
+        assert "##OK##" not in text
+    finally:
+        await client.aclose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("key_kind, task_id", [("valid", None), ("invalid", "unauthorized")])
+async def test_real_java_rejects_missing_sentinel_and_wrong_key(
+    real_java_service, tmp_path, monkeypatch, key_kind, task_id
+):
+    base_url, key, _ = real_java_service
+    monkeypatch.setattr(java_client.settings, "JAVA_API_BASE_URL", base_url)
+    monkeypatch.setattr(java_client.settings, "JAVA_API_KEY", key if key_kind == "valid" else "wrong-key")
+    monkeypatch.setattr(java_client.settings, "EXPORT_TEMP_DIR", str(tmp_path))
+    client = JavaBotClient(max_retries=0)
+    try:
+        source = await client._stream_to_temp_json(
+            [ExportedMessage(id=1, type="message", date="2025-01-01T10:00:00", text="real content")],
+            count=1,
+        )
+        assert await client._upload_file_to_java(source, task_id=task_id) is None
+        assert list(tmp_path.glob("tg_cleaned_*")) == []
+    finally:
+        await client.aclose()
+
+
+@pytest.mark.asyncio
+async def test_real_connection_refusal_cleans_up_and_does_not_log_key(tmp_path, monkeypatch, caplog):
+    with socket.socket() as closed_port:
+        closed_port.bind(("127.0.0.1", 0))
+        port = closed_port.getsockname()[1]
+        monkeypatch.setattr(java_client.settings, "JAVA_API_BASE_URL", f"http://127.0.0.1:{port}")
+        monkeypatch.setattr(java_client.settings, "JAVA_API_KEY", "private-test-key")
+        monkeypatch.setattr(java_client.settings, "EXPORT_TEMP_DIR", str(tmp_path))
+        source = tmp_path / "input.json"
+        source.write_text('{"messages": []}', encoding="utf-8")
+        client = JavaBotClient(max_retries=0)
+        try:
+            assert await client._upload_file_to_java(str(source), task_id="connection-refused") is None
+            assert list(tmp_path.glob("tg_cleaned_*")) == []
+            assert "private-test-key" not in caplog.text
+        finally:
+            await client.aclose()
 
 # ---------- helpers -----------------------------------------------------
 
@@ -30,39 +126,6 @@ def _make_client(**overrides):
     return client, patcher
 
 
-class _StreamResponse:
-    def __init__(self, status_code: int, body: str = "", chunks: list[bytes] | None = None):
-        self.status_code = status_code
-        self._chunks = chunks if chunks is not None else [body.encode("utf-8")]
-
-    async def __aenter__(self):
-        return self
-
-    async def __aexit__(self, exc_type, exc, tb):
-        return False
-
-    async def aiter_bytes(self):
-        for chunk in self._chunks:
-            yield chunk
-
-
-class _FailingStreamResponse(_StreamResponse):
-    async def aiter_bytes(self):
-        yield b"partial"
-        raise OSError("disk/network stream failed")
-
-
-class _StreamSideEffect:
-    def __init__(self, *responses):
-        self.responses = list(responses)
-        self.call_count = 0
-
-    def __call__(self, *args, **kwargs):
-        self.call_count += 1
-        response = self.responses.pop(0) if self.responses else self.last_response
-        self.last_response = response
-        return response
-
 def _make_temp_json(content: bytes = b'{"test": "data"}') -> str:
     fd, path = tempfile.mkstemp(suffix=".json")
     with os.fdopen(fd, "wb") as f:
@@ -77,46 +140,53 @@ def _make_temp_text(content: str) -> str:
     return path
 
 
-async def _raising_messages():
-    raise AssertionError("messages iterator must not be consumed")
-    if False:
-        yield None
+@pytest.fixture
+async def direct_cache(tmp_path):
+    from message_cache import MessageCache
+
+    cache = MessageCache(db_path=str(tmp_path / "direct.db"), artifact_enabled=True,
+                         artifact_dir=str(tmp_path / "artifacts"), artifact_min_bytes=1,
+                         artifact_max_bytes=1024 * 1024)
+    await cache.initialize()
+    try:
+        yield cache
+    finally:
+        await cache.close()
 
 
-class _LineCache:
-    def __init__(self, lines=None, artifact=None, latest_artifact=None):
-        self.lines = list(lines or [])
-        self.artifact = artifact
-        self.latest_artifact = latest_artifact
-        self.saved_artifacts = []
-        self.artifact_hits = 0
-        self.latest_artifact_hits = 0
-        self.iter_calls = []
-
-    async def get_full_export_artifact(self, *args):
-        self.artifact_hits += 1
-        return self.artifact
-
-    async def get_latest_full_export_artifact(self, *args):
-        self.latest_artifact_hits += 1
-        return self.latest_artifact
-
-    async def count_messages(self, chat_id, low_id, high_id, topic_id):
-        assert (chat_id, low_id, high_id, topic_id) == (100, 0, 10, 0)
-        return 1
-
-    async def save_full_export_artifact(self, **kwargs):
-        self.saved_artifacts.append(kwargs)
-        return None
-
-    async def iter_export_lines(self, *args, **kwargs):
-        self.iter_calls.append((args, kwargs))
-        for line in self.lines:
-            yield line
+def direct_row(row_id=10, text="Keep", day=9):
+    return ExportedMessage(id=row_id, type="message", date=f"2026-06-{day:02d}T12:00:00", text=text)
 
 
-class _CacheWithoutLatestArtifact:
-    pass
+def direct_payload(task_id, rows, **options):
+    return SendResponsePayload(task_id=task_id, status="completed", messages=rows,
+                               actual_count=len(rows), chat_title="Direct Chat", language="ru", **options)
+
+
+def full_context(max_id, count):
+    return {"chat_id": 100, "topic_id": 0, "full_export": True, "low_id": 1, "high_id": max_id,
+            "coverage_max_id": max_id, "message_count": count}
+
+
+async def trace_cache(cache):
+    statements = []
+    for connection in [cache._db, *cache._read_conns]:
+        await connection.set_trace_callback(statements.append)
+    return statements
+
+
+async def store_base(cache, client):
+    old = direct_row(text="Old")
+    assert await cache.store_messages(100, [old]) == 1
+    assert await client.send_cached_response_direct(
+        direct_payload("base", [old]), cache, full_context(10, 1)
+    ) == (True, len(b"20260609 Old\n"))
+    artifact = await cache.get_full_export_artifact(100, 0, 10, 1)
+    assert artifact is not None
+    path, size = artifact
+    assert Path(path).read_bytes() == b"20260609 Old\n"
+    assert size == len(b"20260609 Old\n")
+    return Path(path)
 
 
 # ---------- _stream_to_temp_json ----------------------------------------
@@ -125,7 +195,7 @@ class _CacheWithoutLatestArtifact:
 class TestStreamToTempJson:
 
     async def test_writes_valid_json_with_messages(self):
-        client, p = _make_client()
+        client = JavaBotClient()
         try:
             messages = [
                 ExportedMessage(id=1, type="message", date="2025-01-01T10:00:00", text="Hello"),
@@ -144,10 +214,10 @@ class TestStreamToTempJson:
             finally:
                 os.unlink(path)
         finally:
-            p.stop()
+            await client.aclose()
 
     async def test_empty_messages_valid_json(self):
-        client, p = _make_client()
+        client = JavaBotClient()
         try:
             path = await client._stream_to_temp_json([], count=0)
             try:
@@ -158,10 +228,10 @@ class TestStreamToTempJson:
             finally:
                 os.unlink(path)
         finally:
-            p.stop()
+            await client.aclose()
 
     async def test_excludes_none_fields(self):
-        client, p = _make_client()
+        client = JavaBotClient()
         try:
             messages = [
                 ExportedMessage(
@@ -182,10 +252,10 @@ class TestStreamToTempJson:
             finally:
                 os.unlink(path)
         finally:
-            p.stop()
+            await client.aclose()
 
     async def test_entity_wire_omits_null_language_and_custom_emoji_id(self):
-        client, p = _make_client()
+        client = JavaBotClient()
         try:
             message = ExportedMessage(
                 id=1,
@@ -210,633 +280,317 @@ class TestStreamToTempJson:
             finally:
                 os.unlink(path)
         finally:
-            p.stop()
+            await client.aclose()
 
 # ---------- _upload_file_to_java ----------------------------------------
 
 @pytest.mark.asyncio
 class TestUploadFileToJava:
+    @staticmethod
+    def observe_responses(client):
+        statuses = []
+
+        async def observe(response):
+            statuses.append(response.status_code)
+
+        client._http_client.event_hooks["response"].append(observe)
+        return statuses
 
     @staticmethod
-    def _read_and_unlink(path):
-        with open(path, "r", encoding="utf-8") as f:
-            text = f.read()
-        os.unlink(path)
-        return text
+    async def source(client):
+        message = ExportedMessage(id=4, type="message", date="2025-01-03T00:00:00", text="actual content")
+        return await client._stream_to_temp_json([message], count=1)
 
-    async def test_success_returns_cleaned_text_file(self):
-        client, p = _make_client()
-        try:
-            path = _make_temp_json()
-            try:
-                stream = _StreamSideEffect(_StreamResponse(200, "cleaned markdown\n##OK##"))
-                client._http_client.stream = stream
-                result = await client._upload_file_to_java(path)
-                assert self._read_and_unlink(result) == "cleaned markdown"
-                assert stream.call_count == 1
-            finally:
-                os.unlink(path)
-        finally:
-            p.stop()
+    @pytest.mark.parametrize("chunks, expected", [
+        ([b"hello", b"\n#", b"#OK", b"##"], b"hello"),
+        ([b"\n##OK##"], b""),
+        ([b"x" * (1024 * 1024), b"\n##OK##"], b"x" * (1024 * 1024)),
+        ([b"first\n##OK##\nsecond", b"\n##OK##"], b"first\n##OK##\nsecond"),
+    ], ids=["split", "empty", "large", "embedded"])
+    async def test_stream_output_is_exact(self, java_api, chunks, expected):
+        path = await java_api._stream_convert_response_to_file(java_api._iter_list(chunks))
+        assert Path(path).read_bytes() == expected
 
-    async def test_stream_response_has_no_total_output_cap(self):
-        assert not hasattr(java_client, "MAX_CONVERTED_OUTPUT_BYTES")
+    @pytest.mark.parametrize("content", [b"", b"partial without sentinel", b"value##OK##", b"##OK##"])
+    async def test_missing_sentinel_removes_partial_output(self, java_api, tmp_path, content, caplog):
+        result = await java_api._stream_convert_response_to_file(java_api._iter_list([content]))
+        assert result is None
+        assert "sentinel missing" in caplog.text
+        assert list(tmp_path.glob("tg_cleaned_*")) == []
 
-        client, p = _make_client(max_retries=0)
-        try:
-            path = _make_temp_json()
-            try:
-                client._http_client.stream = _StreamSideEffect(
-                    _StreamResponse(200, chunks=[b"a" * (1024 * 1024), b"\n##OK##"])
-                )
-                result = await client._upload_file_to_java(path)
-                assert os.path.getsize(result) == 1024 * 1024
-                os.unlink(result)
-            finally:
-                os.unlink(path)
-        finally:
-            p.stop()
+    async def test_stream_read_error_removes_partial_output(self, java_api, tmp_path, caplog):
+        chunk = tmp_path / "segment"
+        chunk.write_bytes(b"partial-data-before-error")
 
-    async def test_sentinel_split_between_chunks_is_accepted(self, tmp_path):
-        client, p = _make_client(EXPORT_TEMP_DIR=str(tmp_path))
-        try:
-            response = _StreamResponse(
-                200,
-                chunks=[b"hello", b"\n#", b"#OK", b"##"],
-            )
-            result = await client._stream_convert_response_to_file(response, task_id="split")
-            with open(result, "rb") as f:
-                assert f.read() == b"hello"
-            os.unlink(result)
-        finally:
-            p.stop()
+        async def read_files():
+            for part in (chunk, tmp_path / "missing"):
+                yield part.read_bytes()
 
-    async def test_missing_sentinel_removes_partial_output(self, tmp_path):
-        client, p = _make_client(EXPORT_TEMP_DIR=str(tmp_path))
-        try:
-            result = await client._stream_convert_response_to_file(
-                _StreamResponse(200, "partial without sentinel"),
-                task_id="truncated",
-            )
+        result = await java_api._stream_convert_response_to_file(read_files(), task_id="read-error")
+        assert result is None
+        assert "stream failed for task read-error" in caplog.text
+        assert "missing" in caplog.text
+        assert list(tmp_path.glob("tg_cleaned_*")) == []
+
+    async def test_low_disk_reserve_fails_and_removes_output(self, java_api, tmp_path):
+        capacity = shutil.disk_usage(tmp_path).total // (1024 * 1024)
+        with worker_settings(EXPORT_MIN_FREE_DISK_MB=capacity + 1):
+            result = await java_api._stream_convert_response_to_file(java_api._iter_list([b"hello\n##OK##"]))
+        assert result is None
+        assert list(tmp_path.glob("tg_cleaned_*")) == []
+
+    @pytest.mark.parametrize("size, complete", [(102400, True), (16 * 1024 * 1024, False)])
+    async def test_stream_rechecks_only_at_disk_checkpoint(self, java_api, tmp_path, size, complete, caplog):
+        capacity = shutil.disk_usage(tmp_path).total // (1024 * 1024)
+
+        async def pieces():
+            for _ in range(size // 1024):
+                yield b"x" * 1024
+            yield b"\n##OK##"
+
+        # The first reservation happens before reading. Increase the required
+        # reserve once the output exists, so an extra or missed check is visible.
+        with worker_settings(EXPORT_MIN_FREE_DISK_MB=1) as config:
+            async def stream():
+                assert len(list(tmp_path.glob("tg_cleaned_*"))) == 1
+                config.EXPORT_MIN_FREE_DISK_MB = capacity + 1
+                async for part in pieces():
+                    yield part
+            result = await java_api._stream_convert_response_to_file(stream(), "checkpoint")
+        if complete:
+            assert Path(result).read_bytes() == b"x" * size
+        else:
             assert result is None
+            assert "disk reserve exhausted for task checkpoint" in caplog.text
             assert list(tmp_path.glob("tg_cleaned_*")) == []
-        finally:
-            p.stop()
 
-    async def test_stream_exception_removes_partial_output(self, tmp_path):
-        client, p = _make_client(EXPORT_TEMP_DIR=str(tmp_path))
-        try:
-            result = await client._stream_convert_response_to_file(
-                _FailingStreamResponse(200),
-                task_id="boom",
-            )
-            assert result is None
-            assert list(tmp_path.glob("tg_cleaned_*")) == []
-        finally:
-            p.stop()
+    async def test_initial_disk_reserve_includes_unchecked_write_window(self, java_api, tmp_path, caplog):
+        free_mb = shutil.disk_usage(tmp_path).free // (1024 * 1024)
+        with worker_settings(EXPORT_MIN_FREE_DISK_MB=free_mb - 8):
+            assert java_api._has_free_disk_for_write(str(tmp_path / "out"), 1)
+            result = await java_api._stream_convert_response_to_file(java_api._iter_list([b"tiny\n##OK##"]))
+        assert result is None
+        assert f"required={free_mb + 8}MB" in caplog.text
+        assert list(tmp_path.glob("tg_cleaned_*")) == []
 
-    async def test_low_disk_reserve_fails_and_removes_output(self, tmp_path):
-        client, p = _make_client(EXPORT_TEMP_DIR=str(tmp_path), EXPORT_MIN_FREE_DISK_MB=1)
-        try:
-            with patch("java_client.shutil.disk_usage", return_value=MagicMock(free=0)):
-                result = await client._stream_convert_response_to_file(
-                    _StreamResponse(200, "hello\n##OK##"),
-                    task_id="low-disk",
-                )
-            assert result is None
-            assert list(tmp_path.glob("tg_cleaned_*")) == []
-        finally:
-            p.stop()
-
-    async def test_disk_reserve_check_is_not_per_chunk_for_small_chunks(self, tmp_path):
-        client, p = _make_client(EXPORT_TEMP_DIR=str(tmp_path), EXPORT_MIN_FREE_DISK_MB=1)
-        try:
-            chunks = [b"x" * 1024 for _ in range(100)] + [b"\n##OK##"]
-            with patch.object(client, "_has_free_disk_for_write", return_value=True) as guard:
-                result = await client._stream_convert_response_to_file(
-                    _StreamResponse(200, chunks=chunks),
-                    task_id="many-small-chunks",
-                )
-            try:
-                assert result is not None
-                assert guard.call_count == 1
-                assert guard.call_args.args[1] == java_client._DISK_FREE_CHECK_INTERVAL_BYTES
-            finally:
-                if result:
-                    os.unlink(result)
-        finally:
-            p.stop()
-
-    async def test_initial_disk_reserve_includes_unchecked_write_window(self, tmp_path):
-        client, p = _make_client(EXPORT_TEMP_DIR=str(tmp_path), EXPORT_MIN_FREE_DISK_MB=1)
-        try:
-            with patch.object(client, "_has_free_disk_for_write", return_value=False) as guard:
-                result = await client._stream_convert_response_to_file(
-                    _StreamResponse(200, chunks=[b"tiny\n##OK##"]),
-                    task_id="reserve-window",
-                )
-            assert result is None
-            assert guard.call_count == 1
-            assert guard.call_args.args[1] == java_client._DISK_FREE_CHECK_INTERVAL_BYTES
-            assert list(tmp_path.glob("tg_cleaned_*")) == []
-        finally:
-            p.stop()
-
-    async def test_temp_helper_uses_configured_directory(self, tmp_path):
-        client, p = _make_client(EXPORT_TEMP_DIR=str(tmp_path / "exports"))
-        try:
-            fd, path = client._mkstemp(suffix=".txt", prefix="tg_custom_")
+    async def test_temp_helper_uses_configured_directory(self, java_api, tmp_path):
+        with worker_settings(EXPORT_TEMP_DIR=str(tmp_path / "exports")):
+            fd, path = java_api._mkstemp(suffix=".txt", prefix="tg_custom_")
             os.close(fd)
-            try:
-                assert os.path.dirname(path) == str(tmp_path / "exports")
-                assert os.path.exists(path)
-            finally:
-                os.unlink(path)
-        finally:
-            p.stop()
+        assert Path(path).parent == tmp_path / "exports"
+        assert Path(path).is_file()
 
-    async def test_disk_usage_error_fails_closed(self, tmp_path):
-        client, p = _make_client(EXPORT_TEMP_DIR=str(tmp_path), EXPORT_MIN_FREE_DISK_MB=1)
-        try:
-            target = tmp_path / "x.txt"
-            with patch("java_client.shutil.disk_usage", side_effect=OSError("stat failed")):
-                assert client._has_free_disk_for_write(str(target), 1) is False
-        finally:
-            p.stop()
+    async def test_disk_usage_error_fails_closed(self, java_api, tmp_path):
+        target = tmp_path / "missing-directory" / "x.txt"
+        assert not java_api._has_free_disk_for_write(str(target), 1)
 
-    async def test_disk_reserve_exhausted_during_stream_removes_output(self, tmp_path):
-        client, p = _make_client(EXPORT_TEMP_DIR=str(tmp_path), EXPORT_MIN_FREE_DISK_MB=1)
+    async def test_missing_sentinel_cleanup_ignores_already_removed_file(self, java_api, tmp_path, caplog):
+        async def interrupted():
+            yield b"partial without sentinel"
+            [path] = tmp_path.glob("tg_cleaned_*")
+            path.unlink()
+
+        assert await java_api._stream_convert_response_to_file(interrupted()) is None
+        assert "sentinel missing" in caplog.text
+        assert list(tmp_path.glob("tg_cleaned_*")) == []
+
+    async def test_200_without_sentinel_retries_and_removes_each_output(self, java_api, tmp_path, caplog):
+        statuses = self.observe_responses(java_api)
+        result = await java_api._upload_file_to_java(await self.source(java_api))
+        assert result is None
+        assert statuses == [200, 200, 200]
+        assert caplog.text.count("sentinel missing") == 3
+        assert list(tmp_path.glob("tg_cleaned_*")) == []
+
+    async def test_retry_after_output_reserve_is_restored(self, java_api, tmp_path):
+        source = await self.source(java_api)
+        statuses = self.observe_responses(java_api)
+        capacity = shutil.disk_usage(tmp_path).total // (1024 * 1024)
+        with worker_settings(EXPORT_MIN_FREE_DISK_MB=capacity + 1) as config:
+            async def release_reserve(request):
+                if statuses:
+                    config.EXPORT_MIN_FREE_DISK_MB = 1
+
+            java_api._http_client.event_hooks["request"].append(release_reserve)
+            result = await java_api._upload_file_to_java(source, task_id="recover-space")
+        assert statuses == [200, 200]
+        assert "actual content" in Path(result).read_text()
+        assert list(tmp_path.glob("tg_cleaned_*")) == [Path(result)]
+
+    @pytest.mark.parametrize("status, permanent", [
+        (400, True), (401, True), (408, False), (413, True), (429, False), (500, False), (503, False),
+    ])
+    async def test_convert_retry_policy(self, status, permanent):
+        assert java_client._permanent_convert_failure(status) is permanent
+
+    @pytest.mark.parametrize("reason, expected", [("invalid-key", 401), ("empty-file", 400)])
+    async def test_permanent_client_errors_return_none_without_retry(self, java_api, tmp_path, reason, expected):
+        source = tmp_path / "input.json"
+        source.write_bytes(b"" if reason == "empty-file" else b'{"messages": []}')
+        statuses = self.observe_responses(java_api)
+        key = "incorrect-key" if reason == "invalid-key" else java_client.settings.JAVA_API_KEY
+        with worker_settings(JAVA_API_KEY=key):
+            result = await java_api._upload_file_to_java(str(source), task_id="bad-request")
+        assert result is None
+        assert statuses == [expected]
+        assert list(tmp_path.glob("tg_cleaned_*")) == []
+
+    @pytest.mark.parametrize("resume", [False, True])
+    async def test_maintenance_retries_until_service_recovers_or_budget_runs_out(
+        self, java_api, real_java_service, tmp_path, resume
+    ):
+        _, _, cache = real_java_service
+        key = "tg:maintenance_until"
+        statuses = self.observe_responses(java_api)
+        source = await self.source(java_api)
+
+        async def resume_service(response):
+            if resume and response.status_code == 503:
+                cache.delete(key)
+
+        java_api._http_client.event_hooks["response"].append(resume_service)
+        assert cache.set(key, "maintenance", ex=60, nx=True)
         try:
-            with (
-                patch("java_client._DISK_FREE_CHECK_INTERVAL_BYTES", 1),
-                patch.object(client, "_has_free_disk_for_write", side_effect=[True, False]),
-            ):
-                result = await client._stream_convert_response_to_file(
-                    _StreamResponse(200, chunks=[b"payload", b"\n##OK##"]),
-                    task_id="mid-stream-low-disk",
-                )
+            result = await java_api._upload_file_to_java(source, task_id="retry-maintenance")
+        finally:
+            cache.delete(key)
+        if resume:
+            assert statuses == [503, 200]
+            assert "actual content" in Path(result).read_text()
+            assert list(tmp_path.glob("tg_cleaned_*")) == [Path(result)]
+        else:
+            assert statuses == [503, 503, 503]
             assert result is None
             assert list(tmp_path.glob("tg_cleaned_*")) == []
-        finally:
-            p.stop()
 
-    async def test_stream_disk_checkpoint_reserves_next_unchecked_window(self, tmp_path):
-        client, p = _make_client(EXPORT_TEMP_DIR=str(tmp_path), EXPORT_MIN_FREE_DISK_MB=1)
-        try:
-            with (
-                patch("java_client._DISK_FREE_CHECK_INTERVAL_BYTES", 10),
-                patch.object(client, "_has_free_disk_for_write", return_value=True) as guard,
-            ):
-                result = await client._stream_convert_response_to_file(
-                    _StreamResponse(200, chunks=[b"x" * 11, b"\n##OK##"]),
-                    task_id="reserve-next-window",
-                )
-            try:
-                assert result is not None
-                assert [call.args[1] for call in guard.call_args_list] == [10, 10]
-            finally:
-                if result:
-                    os.unlink(result)
-        finally:
-            p.stop()
-
-    async def test_missing_sentinel_cleanup_ignores_already_removed_file(self, tmp_path):
-        client, p = _make_client(EXPORT_TEMP_DIR=str(tmp_path))
-        try:
-            with patch("java_client.os.unlink", side_effect=FileNotFoundError):
-                result = await client._stream_convert_response_to_file(
-                    _StreamResponse(200, "partial without sentinel"),
-                    task_id="truncated",
-                )
-            assert result is None
-        finally:
-            p.stop()
-
-    async def test_200_without_sentinel_treated_as_truncated_and_retries(self):
-        """T23: HTTP 200 без sentinel = truncated stream. Должен ретраить."""
-        client, p = _make_client(max_retries=2)
-        try:
-            path = _make_temp_json()
-            try:
-                stream = _StreamSideEffect(
-                    _StreamResponse(200, "partial content without sentinel"),
-                    _StreamResponse(200, "partial content without sentinel"),
-                    _StreamResponse(200, "partial content without sentinel"),
-                )
-                client._http_client.stream = stream
-                with patch("java_client.asyncio.sleep", new_callable=AsyncMock):
-                    result = await client._upload_file_to_java(path)
-                assert result is None
-                assert stream.call_count == 3
-            finally:
-                os.unlink(path)
-        finally:
-            p.stop()
-
-    async def test_200_sentinel_without_newline_treated_as_truncated(self):
-        """T23 regression: sentinel должен быть точно \n##OK## (с newline)."""
-        client, p = _make_client(max_retries=0)
-        try:
-            path = _make_temp_json()
-            try:
-                client._http_client.stream = _StreamSideEffect(
-                    _StreamResponse(200, "some content##OK##")
-                )
-                with patch("java_client.asyncio.sleep", new_callable=AsyncMock):
-                    result = await client._upload_file_to_java(path)
-                assert result is None, "должен быть None (truncated), а не 'some content'"
-            finally:
-                os.unlink(path)
-        finally:
-            p.stop()
-
-    async def test_200_empty_string_treated_as_truncated(self):
-        """T23 boundary: пустой ответ — не имеет sentinel, тоже truncated."""
-        client, p = _make_client(max_retries=0)
-        try:
-            path = _make_temp_json()
-            try:
-                client._http_client.stream = _StreamSideEffect(_StreamResponse(200, ""))
-                with patch("java_client.asyncio.sleep", new_callable=AsyncMock):
-                    result = await client._upload_file_to_java(path)
-                assert result is None
-            finally:
-                os.unlink(path)
-        finally:
-            p.stop()
-
-    async def test_200_only_sentinel_strips_to_empty_file(self):
-        """T23 boundary: ровно '\n##OK##' (нет контента) → empty file."""
-        client, p = _make_client(max_retries=0)
-        try:
-            path = _make_temp_json()
-            try:
-                client._http_client.stream = _StreamSideEffect(_StreamResponse(200, "\n##OK##"))
-                result = await client._upload_file_to_java(path)
-                assert self._read_and_unlink(result) == ""
-            finally:
-                os.unlink(path)
-        finally:
-            p.stop()
-
-    async def test_200_truncated_then_success_recovers(self):
-        """T23: один truncated → retry → второй с sentinel → success."""
-        client, p = _make_client(max_retries=3)
-        try:
-            path = _make_temp_json()
-            try:
-                stream = _StreamSideEffect(
-                    _StreamResponse(200, "partial chunk"),
-                    _StreamResponse(200, "final result\n##OK##"),
-                )
-                client._http_client.stream = stream
-                with patch("java_client.asyncio.sleep", new_callable=AsyncMock):
-                    result = await client._upload_file_to_java(path)
-                assert self._read_and_unlink(result) == "final result"
-                assert stream.call_count == 2
-            finally:
-                os.unlink(path)
-        finally:
-            p.stop()
-
-    @pytest.mark.parametrize("status", [400, 401, 413])
-    async def test_permanent_client_errors_return_none_without_retry(self, status):
-        client, p = _make_client(max_retries=3)
-        try:
-            path = _make_temp_json()
-            try:
-                stream = _StreamSideEffect(_StreamResponse(status, "Bad request"))
-                client._http_client.stream = stream
-                result = await client._upload_file_to_java(path)
-                assert result is None
-                assert stream.call_count == 1
-            finally:
-                os.unlink(path)
-        finally:
-            p.stop()
-
-    async def test_500_retries_until_exhausted(self):
-        client, p = _make_client(max_retries=2)
-        try:
-            path = _make_temp_json()
-            try:
-                stream = _StreamSideEffect(
-                    _StreamResponse(500, "Server error"),
-                    _StreamResponse(500, "Server error"),
-                    _StreamResponse(500, "Server error"),
-                )
-                client._http_client.stream = stream
-                with patch("java_client.asyncio.sleep", new_callable=AsyncMock):
-                    result = await client._upload_file_to_java(path)
-                assert result is None
-                assert stream.call_count == 3
-            finally:
-                os.unlink(path)
-        finally:
-            p.stop()
-
-    async def test_500_then_success_on_retry(self):
-        client, p = _make_client(max_retries=3)
-        try:
-            path = _make_temp_json()
-            try:
-                stream = _StreamSideEffect(
-                    _StreamResponse(500, "err"),
-                    _StreamResponse(500, "err"),
-                    _StreamResponse(200, "Success!\n##OK##"),
-                )
-                client._http_client.stream = stream
-                with patch("java_client.asyncio.sleep", new_callable=AsyncMock):
-                    result = await client._upload_file_to_java(path)
-                assert self._read_and_unlink(result) == "Success!"
-                assert stream.call_count == 3
-            finally:
-                os.unlink(path)
-        finally:
-            p.stop()
 
 # ---------- send_response orchestration ---------------------------------
 
 @pytest.mark.asyncio
 class TestSendResponse:
+    @staticmethod
+    def completed(task_id, **options):
+        row = ExportedMessage(id=1, type="message", date="2025-01-01T10:00:00", text="first export")
+        return SendResponsePayload(task_id=task_id, status="completed", messages=[row],
+                                   actual_count=1, chat_title="News", **options)
 
     @pytest.mark.parametrize("recipient, expected", [(123, False), (None, True)])
-    async def test_failure_without_bot_token(self, recipient, expected):
-        client, p = _make_client()
-        try:
-            client.bot_token = ""
-            result = await client.send_response(SendResponsePayload(
-                task_id="t1", status="failed", messages=[], error="Export failed",
-                user_chat_id=recipient,
-            ))
-            assert result is expected
-        finally:
-            p.stop()
+    async def test_failure_without_bot_token(self, java_api, recipient, expected):
+        requests = observe_requests(java_api)
+        result = await java_api.send_response(SendResponsePayload(
+            task_id="t1", status="failed", messages=[], error="Export failed",
+            user_chat_id=recipient,
+        ))
+        assert result is expected
+        assert not requests
 
-    @pytest.mark.parametrize("confirmed", [True, False])
-    async def test_failed_status_reports_actual_notification_result(self, confirmed):
-        client, p = _make_client()
-        try:
-            with patch.object(
-                client, "notify_user_failure", new_callable=AsyncMock
-            ) as mock_notify:
-                mock_notify.return_value = confirmed
-                result = await client.send_response(
-                    SendResponsePayload(
-                        task_id="t1",
-                        status="failed",
-                        messages=[],
-                        error="Export failed",
-                        error_code="CHAT_PRIVATE",
-                        user_chat_id=123,
-                    )
-                )
-            assert result is confirmed
-            mock_notify.assert_awaited_once()
-        finally:
-            p.stop()
+    async def test_missing_token_prevents_conversion_for_recipient(self, java_api):
+        requests = observe_requests(java_api)
+        assert not await java_api.send_response(self.completed("no_token", user_chat_id=123))
+        assert not requests
 
-    async def test_completed_calls_upload_and_delivers(self):
-        client, p = _make_client()
-        try:
-            messages = [
-                ExportedMessage(id=1, type="message", date="2025-01-01T00:00:00", text="Test")
-            ]
-            with patch.object(
-                client, "_upload_file_to_java", new_callable=AsyncMock
-            ) as mock_upload, patch.object(
-                client, "_send_file_path_to_user", new_callable=AsyncMock
-            ) as mock_send:
-                cleaned_path = _make_temp_text("cleaned text")
-                mock_upload.return_value = cleaned_path
-                mock_send.return_value = True
+    async def test_failed_status_requires_confirmed_notice(self, delivery):
+        client, requests = delivery
+        result = await client.send_response(SendResponsePayload(
+            task_id="failed_export", status="failed", messages=[], error="private failure",
+            user_chat_id=123, language="ru",
+        ))
+        assert result is False
+        assert methods(requests) == ["sendMessage"]
+        data = form(requests[0])
+        assert data["chat_id"] == "123"
+        assert data["text"] == "❌ Не удалось завершить экспорт. Попробуйте снова. Задача: failed_export"
 
-                result = await client.send_response(
-                    SendResponsePayload(
-                        task_id="t1",
-                        status="completed",
-                        messages=messages,
-                        actual_count=1,
-                        user_chat_id=123,
-                        chat_title="Test Chat",
-                    )
-                )
+    async def test_completed_converts_and_recovers_confirmed_delivery(self, delivery, tmp_path):
+        client, requests = delivery
+        payload = self.completed("receipt", user_chat_id=123)
+        await client.delivery_receipt("receipt", "News_all.txt", 41)
+        assert await client.send_response(payload) is True
+        assert methods(requests) == ["convert"]
+        assert payload.converted_bytes >= len("first export")
+        assert await client.delivery_receipt_lookup("receipt", "News_all.txt") == 41
+        assert not list(tmp_path.iterdir())
 
-            assert result is True
-            mock_upload.assert_called_once()
-            mock_send.assert_called_once()
-            assert not os.path.exists(cleaned_path)
-        finally:
-            p.stop()
+    async def test_delivery_failure_reports_only_after_converting_real_document(self, delivery, tmp_path):
+        client, requests = delivery
+        payload = self.completed("unconfirmed", user_chat_id=123, language="ru")
+        await client.delivery_receipt("unconfirmed", "Other_all.txt", 91)
+        assert await client.send_response(payload) is False
+        assert methods(requests) == ["convert", "sendDocument", "sendMessage"]
+        multipart = parts(requests[1])
+        assert multipart["chat_id"].get_payload(decode=True) == b"123"
+        document = multipart["document"]
+        assert document.get_filename() == "News_all.txt"
+        content = document.get_payload(decode=True)
+        assert b"first export" in content and b"##OK##" not in content
+        assert len(content) == payload.converted_bytes
+        notice = form(requests[2])
+        assert notice["chat_id"] == "123"
+        assert notice["text"] == "Не удалось отправить файл. Попробуйте снова."
+        assert await client.delivery_receipt_lookup("unconfirmed", "News_all.txt") is None
+        assert not list(tmp_path.iterdir())
 
-    async def test_delivery_failure_returns_false(self):
-        client, p = _make_client()
-        try:
-            messages = [
-                ExportedMessage(id=1, type="message", date="2025-01-01T00:00:00", text="Test")
-            ]
-            with patch.object(
-                client, "_upload_file_to_java", new_callable=AsyncMock
-            ) as mock_upload, patch.object(
-                client, "_send_file_path_to_user", new_callable=AsyncMock
-            ) as mock_send, patch.object(
-                client, "notify_user_failure", new_callable=AsyncMock
-            ) as mock_notify:
-                cleaned_path = _make_temp_text("cleaned text")
-                mock_upload.return_value = cleaned_path
-                mock_send.return_value = False  # delivery failed
+    async def test_rejected_java_request_never_sends_document(self, delivery, tmp_path):
+        client, requests = delivery
+        payload = self.completed("unauthorized_request", user_chat_id=123, language="ru")
+        with worker_settings(JAVA_API_KEY="wrong-key"):
+            assert await client.send_response(payload) is False
+        assert methods(requests) == ["convert", "sendMessage"]
+        assert payload.converted_bytes is None
+        notice = form(requests[1])
+        assert notice["chat_id"] == "123"
+        assert notice["text"] == "❌ Сервис экспорта недоступен. Попробуйте позже."
+        assert not list(tmp_path.iterdir())
 
-                result = await client.send_response(
-                    SendResponsePayload(
-                        task_id="t1",
-                        status="completed",
-                        messages=messages,
-                        actual_count=1,
-                        user_chat_id=123,
-                    )
-                )
+    async def test_empty_export_notifies_user_without_java_roundtrip(self, delivery):
+        client, requests = delivery
+        payload = SendResponsePayload(
+            task_id="empty", status="completed", messages=[], actual_count=0,
+            user_chat_id=42, from_date="2026-04-14", to_date="2026-04-15", language="ru",
+        )
+        assert await client.send_response(payload) is False
+        assert methods(requests) == ["sendMessage"]
+        data = form(requests[0])
+        assert data["chat_id"] == "42"
+        assert "не найдено" in data["text"]
+        assert "2026-04-14" in data["text"]
+        assert "2026-04-15" in data["text"]
 
-            assert result is False
-            mock_notify.assert_called_once()
-            assert not os.path.exists(cleaned_path)
-        finally:
-            p.stop()
+    async def test_empty_export_closes_open_jsonl_before_notice(self, delivery, tmp_path):
+        client, requests = delivery
+        source = tmp_path / "messages.jsonl"
+        source.write_text(self.completed("source").messages[0].model_dump_json() + "\n", encoding="utf-8")
+        stream = _JsonlMessageIterator(source)
+        assert (await anext(stream)).text == "first export"
+        descriptor = stream._file
+        assert not descriptor.closed
+        payload = SendResponsePayload(task_id="closed", status="completed", messages=stream, user_chat_id=42)
+        assert await client.send_response(payload) is False
+        assert descriptor.closed
+        assert methods(requests) == ["sendMessage"]
 
-    async def test_upload_returns_none_triggers_failure_notify(self):
-        client, p = _make_client()
-        try:
-            messages = [
-                ExportedMessage(id=1, type="message", date="2025-01-01T00:00:00", text="Test")
-            ]
-            with patch.object(
-                client, "_upload_file_to_java", new_callable=AsyncMock
-            ) as mock_upload, patch.object(
-                client, "notify_user_failure", new_callable=AsyncMock
-            ) as mock_notify:
-                mock_upload.return_value = None  # simulate Java API outage
+    async def test_empty_export_reports_cleanup_error_but_still_attempts_notice(self, delivery, tmp_path, caplog):
+        client, requests = delivery
 
-                result = await client.send_response(
-                    SendResponsePayload(
-                        task_id="t1",
-                        status="completed",
-                        messages=messages,
-                        actual_count=1,
-                        user_chat_id=123,
-                    )
-                )
+        async def rows():
+            with tempfile.NamedTemporaryFile(dir=tmp_path) as f:
+                yield f.name
 
-            assert result is False
-            mock_notify.assert_called_once()
-        finally:
-            p.stop()
+        stream = rows()
+        Path(await anext(stream)).unlink()
+        with caplog.at_level("DEBUG", logger="java_client"):
+            payload = SendResponsePayload(task_id="closed_twice", status="completed", messages=stream, user_chat_id=42)
+            assert not await client.send_response(payload)
+        assert "aclose() on empty messages iterator raised" in caplog.text
+        assert stream.ag_frame is None
+        assert methods(requests) == ["sendMessage"]
 
-    async def test_empty_export_notifies_user_without_java_roundtrip(self):
-        # actual_count=0: перехватываем ДО Java round-trip, пользователю — sendMessage.
-        client, p = _make_client()
-        try:
-            with patch.object(
-                client, "_stream_to_temp_json", new_callable=AsyncMock
-            ) as mock_stream, patch.object(
-                client, "_upload_file_to_java", new_callable=AsyncMock
-            ) as mock_upload, patch.object(
-                client, "_send_file_path_to_user", new_callable=AsyncMock
-            ) as mock_send, patch.object(
-                client, "notify_user_failure", new_callable=AsyncMock
-            ) as mock_notify_failure:
-                client._http_client.post = AsyncMock(return_value=MagicMock(status_code=200, json=lambda: {"ok": True, "result": {"message_id": 42}}))
+    async def test_empty_export_without_user_chat_id_is_silent_noop(self, delivery):
+        client, requests = delivery
+        payload = SendResponsePayload(task_id="empty", status="completed", messages=[])
+        assert await client.send_response(payload) is True
+        assert not requests
 
-                result = await client.send_response(
-                    SendResponsePayload(
-                        task_id="t_empty",
-                        status="completed",
-                        messages=[],
-                        actual_count=0,
-                        user_chat_id=42,
-                        from_date="2026-04-14",
-                        to_date="2026-04-15",
-                    )
-                )
-
-            assert result is True
-            mock_stream.assert_not_called()
-            mock_upload.assert_not_called()
-            mock_send.assert_not_called()
-            mock_notify_failure.assert_not_called()
-
-            client._http_client.post.assert_called_once()
-            call_args = client._http_client.post.call_args
-            url = call_args[0][0]
-            data = call_args[1]["data"]
-            assert "/sendMessage" in url
-            assert "/sendDocument" not in url
-            assert data["chat_id"] == 42
-            assert "не найдено" in data["text"]
-            assert "2026-04-14" in data["text"]
-            assert "2026-04-15" in data["text"]
-        finally:
-            p.stop()
-
-    async def test_empty_export_closes_async_iterator(self):
-        # messages из main.py часто async-итератор — при actual_count==0
-        # мы НЕ итерируем его в _stream_to_temp_json, поэтому send_response
-        # должен явно aclose() чтобы не висел открытый SQLite-курсор/батч.
-        # aclose у native async_generator read-only, поэтому имитируем через
-        # класс с собственным aclose — getattr(..., "aclose", None) его найдёт.
-        client, p = _make_client()
-        try:
-            client._http_client.post = AsyncMock(return_value=MagicMock(status_code=200, json=lambda: {"ok": True, "result": {"message_id": 42}}))
-
-            class TrackedAsyncIter:
-                def __init__(self):
-                    self.closed = False
-
-                def __aiter__(self):
-                    return self
-
-                async def __anext__(self):
-                    raise StopAsyncIteration
-
-                async def aclose(self):
-                    self.closed = True
-
-            messages_iter = TrackedAsyncIter()
-
-            result = await client.send_response(
-                SendResponsePayload(
-                    task_id="t_empty",
-                    status="completed",
-                    messages=messages_iter,
-                    actual_count=0,
-                    user_chat_id=42,
-                )
-            )
-
-            assert result is True
-            assert messages_iter.closed, (
-                "async iterator должен быть закрыт при empty-export early return"
-            )
-        finally:
-            p.stop()
-
-    async def test_empty_export_aclose_swallows_errors(self):
-        # Даже если aclose() кидает — send_response не должен падать,
-        # уведомление пользователю всё равно должно уйти.
-        client, p = _make_client()
-        try:
-            client._http_client.post = AsyncMock(return_value=MagicMock(status_code=200, json=lambda: {"ok": True, "result": {"message_id": 42}}))
-
-            class FailingAclose:
-                def __aiter__(self):
-                    return self
-
-                async def __anext__(self):
-                    raise StopAsyncIteration
-
-                async def aclose(self):
-                    raise RuntimeError("boom")
-
-            result = await client.send_response(
-                SendResponsePayload(
-                    task_id="t_empty",
-                    status="completed",
-                    messages=FailingAclose(),
-                    actual_count=0,
-                    user_chat_id=42,
-                )
-            )
-
-            assert result is True
-            # Уведомление ушло, несмотря на ошибку aclose
-            client._http_client.post.assert_called_once()
-        finally:
-            p.stop()
-
-    async def test_empty_export_without_user_chat_id_is_silent_noop(self):
-        client, p = _make_client()
-        try:
-            with patch.object(
-                client, "_stream_to_temp_json", new_callable=AsyncMock
-            ) as mock_stream, patch.object(
-                client, "_upload_file_to_java", new_callable=AsyncMock
-            ) as mock_upload:
-                client._http_client.post = AsyncMock()
-
-                result = await client.send_response(
-                    SendResponsePayload(
-                        task_id="t_empty",
-                        status="completed",
-                        messages=[],
-                        actual_count=0,
-                        user_chat_id=None,
-                    )
-                )
-
-            assert result is True
-            mock_stream.assert_not_called()
-            mock_upload.assert_not_called()
-            client._http_client.post.assert_not_called()
-        finally:
-            p.stop()
 
 class TestDirectCachedResponse:
 
@@ -881,11 +635,11 @@ class TestDirectCachedResponse:
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize("route", ["java-staging", "direct", "direct-filtered-empty"])
-    async def test_ready_input_does_not_starve_cancellation_and_other_jobs(self, tmp_path, route):
+    async def test_ready_input_does_not_starve_cancellation_and_other_jobs(self, tmp_path, route, java_api):
         import asyncio
         from pathlib import Path
 
-        client, settings_patch = _make_client(EXPORT_TEMP_DIR=str(tmp_path))
+        client = java_api
         msg = ExportedMessage(id=1, date="2026-12-22T12:00:00", text="fixture")
         consumed = 0
         total = 4096
@@ -922,7 +676,6 @@ class TestDirectCachedResponse:
             assert not list(tmp_path.iterdir())
         finally:
             await stream.aclose()
-            settings_patch.stop()
 
     def test_format_cached_message_line_matches_java_shape(self):
         msg = ExportedMessage(
@@ -967,642 +720,197 @@ class TestDirectCachedResponse:
             msg, include_keywords=[], exclude_keywords=["gamma"]
         ) is None
 
-    def test_count_export_text_bytes_uses_file_size_without_reading(self, tmp_path, monkeypatch):
+    def test_count_export_text_bytes_uses_file_size_without_reading(self, tmp_path):
         path = tmp_path / "export.txt"
-        path.write_bytes("20260609 Привет\n".encode("utf-8"))
-        expected = path.stat().st_size
+        content = "20260609 Привет\n".encode("utf-8")
+        path.write_bytes(content)
+        assert JavaBotClient._count_export_text_bytes(str(path)) == len(content)
+        # A directory has stat metadata but cannot be opened as a regular file.
+        assert JavaBotClient._count_export_text_bytes(str(tmp_path)) == tmp_path.stat().st_size
 
-        def fail_open(*args, **kwargs):
-            raise AssertionError("byte count must not read export text")
+    @pytest.mark.parametrize("cached", [False, True])
+    async def test_direct_filtered_document_has_exact_bytes_and_never_calls_java(
+        self, delivery, direct_cache, cached, tmp_path,
+    ):
+        client, requests = delivery
+        rows = [direct_row(), direct_row(11, "Discard")]
+        payload = direct_payload("direct_filtered", rows, user_chat_id=42, keywords="keep")
+        cache = context = None
+        if cached:
+            cache = direct_cache
+            assert await cache.store_messages(100, rows) == 2
+            context = full_context(11, 2)
+            spool = _JsonlMessageIterator(tmp_path / "unopened.jsonl")
+            payload.messages = spool
+        expected = b"20260609 Keep\n"
+        assert await client.send_cached_response_direct(payload, cache, context) == (False, len(expected))
+        assert methods(requests) == ["sendDocument", "sendMessage"]
+        data = parts(requests[0])
+        assert data["chat_id"].get_payload(decode=True) == b"42"
+        assert data["document"].get_filename() == "Direct_Chat_all.txt"
+        assert data["document"].get_payload(decode=True) == expected
+        assert form(requests[1])["text"] == "Не удалось отправить файл. Попробуйте снова."
+        if cached:
+            assert spool._file is None and not spool._closed
+            assert await cache.get_full_export_artifact(100, 0, 11, 2) is None
+        assert not list(tmp_path.glob("tg_direct_*"))
 
-        monkeypatch.setattr("builtins.open", fail_open)
+    @pytest.mark.parametrize("confirmed", [False, True])
+    async def test_artifact_hit_never_renders_again_and_survives_failed_delivery(
+        self, delivery, direct_cache, tmp_path, confirmed,
+    ):
+        client, requests = delivery
+        artifact = await store_base(direct_cache, client)
+        inode = artifact.stat().st_ino
+        statements = await trace_cache(direct_cache)
+        payload = direct_payload("exact_" + str(confirmed), [direct_row(text="Old")], user_chat_id=42)
+        spool = _JsonlMessageIterator(tmp_path / "unopened.jsonl")
+        payload.messages = spool
+        if confirmed:
+            await client.delivery_receipt(payload.task_id, "Direct_Chat_all.txt", 72)
+        result = await client.send_cached_response_direct(payload, direct_cache, full_context(10, 1))
+        assert result == (confirmed, len(b"20260609 Old\n"))
+        assert not spool._closed and spool._file is None
+        assert artifact.stat().st_ino == inode
+        assert artifact.read_bytes() == b"20260609 Old\n"
+        assert not any("FROM messages" in sql for sql in statements)
+        assert sum("FROM export_artifacts" in sql for sql in statements) == 1
+        if confirmed:
+            assert not requests
+        else:
+            assert methods(requests) == ["sendDocument", "sendMessage"]
+            assert parts(requests[0])["document"].get_payload(decode=True) == artifact.read_bytes()
+            assert form(requests[1])["text"] == "Не удалось отправить файл. Попробуйте снова."
 
-        assert JavaBotClient._count_export_text_bytes(str(path)) == expected
+    @pytest.mark.parametrize("tail, suffix", [
+        ([direct_row(11, "New A", 10), direct_row(12, "New B", 10)], b"20260610 New A\n20260610 New B\n"),
+        ([direct_row(11, "   ", 10)], b""),
+    ], ids=["visible", "empty"])
+    async def test_extension_reads_only_fresh_tail_and_commits_new_coverage(
+        self, delivery, direct_cache, tail, suffix, tmp_path,
+    ):
+        client, requests = delivery
+        await store_base(direct_cache, client)
+        assert await direct_cache.store_messages(100, tail) == len(tail)
+        statements = await trace_cache(direct_cache)
+        max_id = tail[-1].id
+        count = len(tail) + 1
+        expected = b"20260609 Old\n" + suffix
+        payload = direct_payload(f"tail_{max_id}", [direct_row(text="Old"), *tail], user_chat_id=42)
+        await client.delivery_receipt(payload.task_id, "Direct_Chat_all.txt", 51)
+        result = await client.send_cached_response_direct(payload, direct_cache, full_context(max_id, count))
+        assert result == (True, len(expected))
+        assert not requests
+        selects = [sql for sql in statements if "SELECT msg_id, data, formatted_line" in sql]
+        assert len(selects) == 1
+        assert f"msg_id BETWEEN 11 AND {max_id}" in selects[0]
+        artifact = await direct_cache.get_full_export_artifact(100, 0, max_id, count)
+        assert artifact is not None
+        assert artifact[1] == len(expected)
+        assert Path(artifact[0]).read_bytes() == expected
+        assert not list(tmp_path.glob("tg_direct_*"))
 
-    @pytest.mark.asyncio
-    async def test_direct_cached_response_writes_txt_and_skips_java_upload(self, tmp_path):
-        client, p = _make_client(EXPORT_TEMP_DIR=str(tmp_path))
-        try:
-            messages = [
-                ExportedMessage(id=1, type="message", date="2026-06-09T12:00:00", text="Keep"),
-                ExportedMessage(id=2, type="message", date="2026-06-09T12:01:00", text="Drop"),
-            ]
-            captured = {}
+    @pytest.mark.parametrize("base", ["absent", "current", "none", "trimmed"])
+    async def test_extension_requires_matching_older_prefix(self, java_api, direct_cache, tmp_path, base):
+        payload = direct_payload("extension", [direct_row(text="Old")])
+        if base in ("current", "trimmed"):
+            await store_base(direct_cache, java_api)
+        if base == "trimmed":
+            await direct_cache._db.execute("DELETE FROM messages WHERE chat_id=100 AND msg_id=10")
+            await direct_cache._db.commit()
+        cache = None if base == "none" else direct_cache
+        trace = await trace_cache(direct_cache)
+        context = full_context(11, 2) if base == "trimmed" else full_context(10, 1)
+        assert await java_api._try_extend_full_export_artifact(payload, cache, context) is None
+        assert not any("SELECT msg_id, data" in sql for sql in trace)
+        assert not list(tmp_path.glob("tg_direct_inc_*"))
 
-            async def fake_send(chat_id, task_id, file_path, filename):
-                captured["chat_id"] = chat_id
-                captured["filename"] = filename
-                with open(file_path, encoding="utf-8") as f:
-                    captured["content"] = f.read()
-                return True
+    @pytest.mark.parametrize("recipient", [None, 42])
+    async def test_empty_after_filter_does_not_upload(self, delivery, tmp_path, recipient):
+        client, requests = delivery
+        payload = direct_payload("filtered_empty", [direct_row()], user_chat_id=recipient, keywords="absent")
+        assert await client.send_cached_response_direct(payload) == (recipient is None, 0)
+        if recipient:
+            assert methods(requests) == ["sendMessage"]
+            assert "не найдено" in form(requests[0])["text"]
+        else:
+            assert not requests
+        assert not list(tmp_path.glob("tg_direct_*"))
 
-            with patch.object(
-                client, "_upload_file_to_java", new_callable=AsyncMock
-            ) as mock_upload, patch.object(
-                client, "_send_file_path_to_user", side_effect=fake_send
-            ) as mock_send:
-                success, bytes_count = await client.send_cached_response_direct(
-                    SendResponsePayload(
-                        task_id="direct_1",
-                        status="completed",
-                        messages=messages,
-                        actual_count=2,
-                        user_chat_id=42,
-                        chat_title="Direct Chat",
-                        keywords="keep",
-                    )
-                )
+    @pytest.mark.parametrize("status, error, notice", [
+        ("completed", None, "не найдено"),
+        ("failed", "internal error", "Не удалось завершить экспорт"),
+    ])
+    async def test_no_conversion_for_failure_or_zero_count(self, delivery, status, error, notice):
+        client, requests = delivery
+        payload = SendResponsePayload(task_id="direct_notice", status=status, messages=[],
+                                      language="ru", user_chat_id=42, error=error)
+        assert await client.send_cached_response_direct(payload) == (False, None)
+        assert methods(requests) == ["sendMessage"]
+        assert notice in form(requests[0])["text"]
+        payload.user_chat_id = None
+        assert await client.send_cached_response_direct(payload) == (True, None)
+        assert methods(requests) == ["sendMessage"]
 
-            assert success is True
-            assert bytes_count == len("20260609 Keep\n".encode("utf-8"))
-            assert captured["chat_id"] == 42
-            assert captured["filename"] == "Direct_Chat_all.txt"
-            assert captured["content"] == "20260609 Keep\n"
-            mock_upload.assert_not_called()
-            mock_send.assert_called_once()
-            assert list(tmp_path.glob("tg_direct_*")) == []
-        finally:
-            p.stop()
+    async def test_invisible_cached_line_notifies_and_cleans(self, delivery, direct_cache, tmp_path):
+        client, requests = delivery
+        assert await direct_cache.store_messages(100, [direct_row()]) == 1
+        await direct_cache._db.execute("UPDATE messages SET formatted_line=? WHERE chat_id=100", ("\ufeff",))
+        await direct_cache._db.commit()
+        payload = direct_payload("invisible", [direct_row()], user_chat_id=42)
+        result = await client.send_cached_response_direct(payload, direct_cache, full_context(10, 1))
+        assert result == (False, 0)
+        assert methods(requests) == ["sendMessage"]
+        assert "не найдено" in form(requests[0])["text"]
+        assert not list(tmp_path.glob("tg_direct_*"))
+        assert await direct_cache.get_full_export_artifact(100, 0, 10, 1) is None
 
-    @pytest.mark.asyncio
-    async def test_direct_cached_response_streams_preformatted_cache_lines(self, tmp_path):
-        client, p = _make_client(EXPORT_TEMP_DIR=str(tmp_path))
-        cache = _LineCache(lines=["20260609 Keep"])
-        captured = {}
+    async def test_direct_export_without_user_returns_byte_count_and_removes_file(self, delivery, tmp_path):
+        client, requests = delivery
+        payload = direct_payload("no_user", [direct_row(text="Привет")])
+        expected = "20260609 Привет\n".encode()
+        assert await client.send_cached_response_direct(payload) == (True, len(expected))
+        assert not requests
+        assert not list(tmp_path.glob("tg_direct_*"))
 
-        async def fake_send(chat_id, task_id, file_path, filename):
-            with open(file_path, encoding="utf-8") as f:
-                captured["content"] = f.read()
-            return True
+    async def test_unlinked_document_does_not_mask_delivery_result(self, delivery, tmp_path):
+        client, requests = delivery
+        removed = []
 
-        try:
-            with patch.object(client, "_send_file_path_to_user", side_effect=fake_send):
-                success, bytes_count = await client.send_cached_response_direct(
-                    SendResponsePayload(
-                        task_id="direct_lines",
-                        status="completed",
-                        messages=_raising_messages(),
-                        actual_count=1,
-                        user_chat_id=42,
-                        chat_title="Direct Lines",
-                    ),
-                    cache=cache,
-                    cache_context={
-                        "chat_id": 100,
-                        "topic_id": 0,
-                        "range_type": "id",
-                        "low_id": 1,
-                        "high_id": 1,
-                        "full_export": False,
-                    },
-                )
-
-            assert success is True
-            assert bytes_count == len("20260609 Keep\n".encode("utf-8"))
-            assert captured["content"] == "20260609 Keep\n"
-            assert cache.saved_artifacts == []
-        finally:
-            p.stop()
-
-    @pytest.mark.asyncio
-    async def test_direct_cached_response_uses_artifact_hit_without_consuming_messages(self, tmp_path):
-        client, p = _make_client(EXPORT_TEMP_DIR=str(tmp_path))
-        artifact = tmp_path / "artifact.txt"
-        artifact.write_text("20260609 Cached\n", encoding="utf-8")
-        cache = _LineCache(artifact=(str(artifact), artifact.stat().st_size))
-        captured = {}
-
-        async def fake_send(chat_id, task_id, file_path, filename):
-            captured["path"] = file_path
-            with open(file_path, encoding="utf-8") as f:
-                captured["content"] = f.read()
-            return True
-
-        try:
-            with patch.object(client, "_send_file_path_to_user", side_effect=fake_send):
-                success, bytes_count = await client.send_cached_response_direct(
-                    SendResponsePayload(
-                        task_id="direct_artifact",
-                        status="completed",
-                        messages=_raising_messages(),
-                        actual_count=1,
-                        user_chat_id=42,
-                        chat_title="Direct Artifact",
-                    ),
-                    cache=cache,
-                    cache_context={
-                        "chat_id": 100,
-                        "topic_id": 0,
-                        "range_type": "id",
-                        "low_id": 0,
-                        "high_id": 10,
-                        "coverage_max_id": 10,
-                        "message_count": 1,
-                        "full_export": True,
-                    },
-                )
-
-            assert success is True
-            assert bytes_count == artifact.stat().st_size
-            assert captured["path"] == str(artifact)
-            assert captured["content"] == "20260609 Cached\n"
-            assert artifact.exists()
-        finally:
-            p.stop()
-
-    @pytest.mark.asyncio
-    async def test_direct_cached_response_artifact_send_failure_notifies(self, tmp_path):
-        client, p = _make_client(EXPORT_TEMP_DIR=str(tmp_path))
-        artifact = tmp_path / "artifact.txt"
-        artifact.write_text("20260609 Cached\n", encoding="utf-8")
-        cache = _LineCache(artifact=(str(artifact), artifact.stat().st_size))
-
-        try:
-            with patch.object(
-                client, "_send_file_path_to_user", new_callable=AsyncMock, return_value=False
-            ) as mock_send, patch.object(
-                client, "notify_user_failure", new_callable=AsyncMock
-            ) as mock_notify:
-                success, bytes_count = await client.send_cached_response_direct(
-                    SendResponsePayload(
-                        task_id="direct_artifact_send_fail",
-                        status="completed",
-                        messages=_raising_messages(),
-                        actual_count=1,
-                        user_chat_id=42,
-                        chat_title="Direct Artifact",
-                    ),
-                    cache=cache,
-                    cache_context={
-                        "chat_id": 100,
-                        "topic_id": 0,
-                        "range_type": "id",
-                        "low_id": 0,
-                        "high_id": 10,
-                        "coverage_max_id": 10,
-                        "message_count": 1,
-                        "full_export": True,
-                    },
-                )
-
-            assert success is False
-            assert bytes_count == artifact.stat().st_size
-            mock_send.assert_awaited_once()
-            mock_notify.assert_awaited_once()
-            assert cache.latest_artifact_hits == 0
-            assert cache.saved_artifacts == []
-        finally:
-            p.stop()
-
-    @pytest.mark.asyncio
-    async def test_direct_cached_response_extends_previous_artifact_with_fresh_tail(self, tmp_path):
-        client, p = _make_client(EXPORT_TEMP_DIR=str(tmp_path))
-        artifact = tmp_path / "artifact.txt"
-        artifact.write_text("20260609 Old\n", encoding="utf-8", newline="\n")
-        cache = _LineCache(
-            lines=[None, "20260610 New A", "20260610 New B"],
-            latest_artifact=(str(artifact), artifact.stat().st_size, 10, 1),
-        )
-        captured = {}
-
-        async def fake_send(chat_id, task_id, file_path, filename):
-            captured["path"] = file_path
-            with open(file_path, encoding="utf-8") as f:
-                captured["content"] = f.read()
-            return True
-
-        try:
-            with patch.object(client, "_send_file_path_to_user", side_effect=fake_send):
-                success, bytes_count = await client.send_cached_response_direct(
-                    SendResponsePayload(
-                        task_id="direct_artifact_extend",
-                        status="completed",
-                        messages=_raising_messages(),
-                        actual_count=3,
-                        user_chat_id=42,
-                        chat_title="Direct Artifact",
-                    ),
-                    cache=cache,
-                    cache_context={
-                        "chat_id": 100,
-                        "topic_id": 0,
-                        "range_type": "id",
-                        "low_id": 0,
-                        "high_id": 12,
-                        "coverage_max_id": 12,
-                        "message_count": 3,
-                        "full_export": True,
-                    },
-                )
-
-            assert success is True
-            assert bytes_count == len(captured["content"].encode("utf-8"))
-            assert captured["content"] == "20260609 Old\n20260610 New A\n20260610 New B\n"
-            assert cache.artifact_hits == 1
-            assert cache.latest_artifact_hits == 1
-            assert cache.iter_calls[0][0] == (100, 11, 12)
-            assert cache.saved_artifacts[0]["coverage_max_id"] == 12
-            assert cache.saved_artifacts[0]["message_count"] == 3
-        finally:
-            p.stop()
-
-    @pytest.mark.asyncio
-    async def test_try_extend_artifact_skips_when_cache_has_no_latest_lookup(self, tmp_path):
-        client, p = _make_client(EXPORT_TEMP_DIR=str(tmp_path))
-        try:
-            result = await client._try_extend_full_export_artifact(
-                SendResponsePayload(
-                    task_id="direct_artifact_no_latest",
-                    status="completed",
-                    messages=_raising_messages(),
-                    actual_count=1,
-                ),
-                _CacheWithoutLatestArtifact(),
-                {
-                    "chat_id": 100,
-                    "topic_id": 0,
-                    "coverage_max_id": 10,
-                    "message_count": 1,
-                },
-            )
-
-            assert result is None
-        finally:
-            p.stop()
-
-    @pytest.mark.asyncio
-    async def test_try_extend_artifact_skips_when_no_base_artifact(self, tmp_path):
-        client, p = _make_client(EXPORT_TEMP_DIR=str(tmp_path))
-        cache = _LineCache(latest_artifact=None)
-        try:
-            result = await client._try_extend_full_export_artifact(
-                SendResponsePayload(
-                    task_id="direct_artifact_no_base",
-                    status="completed",
-                    messages=_raising_messages(),
-                    actual_count=1,
-                ),
-                cache,
-                {
-                    "chat_id": 100,
-                    "topic_id": 0,
-                    "coverage_max_id": 10,
-                    "message_count": 1,
-                },
-            )
-
-            assert result is None
-            assert cache.latest_artifact_hits == 1
-        finally:
-            p.stop()
-
-    @pytest.mark.asyncio
-    async def test_try_extend_artifact_skips_when_base_is_not_older(self, tmp_path):
-        client, p = _make_client(EXPORT_TEMP_DIR=str(tmp_path))
-        artifact = tmp_path / "artifact.txt"
-        artifact.write_text("20260609 Old\n", encoding="utf-8")
-        cache = _LineCache(
-            latest_artifact=(str(artifact), artifact.stat().st_size, 10, 1),
-        )
-        try:
-            result = await client._try_extend_full_export_artifact(
-                SendResponsePayload(
-                    task_id="direct_artifact_base_not_older",
-                    status="completed",
-                    messages=_raising_messages(),
-                    actual_count=1,
-                ),
-                cache,
-                {
-                    "chat_id": 100,
-                    "topic_id": 0,
-                    "coverage_max_id": 10,
-                    "message_count": 1,
-                },
-            )
-
-            assert result is None
-            assert cache.iter_calls == []
-        finally:
-            p.stop()
-
-    @pytest.mark.asyncio
-    async def test_direct_cached_response_refreshes_artifact_when_tail_has_no_exportable_lines(self, tmp_path):
-        client, p = _make_client(EXPORT_TEMP_DIR=str(tmp_path))
-        artifact = tmp_path / "artifact.txt"
-        artifact.write_text("20260609 Old", encoding="utf-8")
-        cache = _LineCache(
-            lines=[],
-            latest_artifact=(str(artifact), artifact.stat().st_size, 10, 1),
-        )
-        captured = {}
-
-        async def fake_send(chat_id, task_id, file_path, filename):
-            with open(file_path, encoding="utf-8") as f:
-                captured["content"] = f.read()
-            return True
-
-        try:
-            with patch.object(client, "_send_file_path_to_user", side_effect=fake_send):
-                success, bytes_count = await client.send_cached_response_direct(
-                    SendResponsePayload(
-                        task_id="direct_artifact_extend_empty_tail",
-                        status="completed",
-                        messages=_raising_messages(),
-                        actual_count=2,
-                        user_chat_id=42,
-                        chat_title="Direct Artifact",
-                    ),
-                    cache=cache,
-                    cache_context={
-                        "chat_id": 100,
-                        "topic_id": 0,
-                        "range_type": "id",
-                        "low_id": 0,
-                        "high_id": 11,
-                        "coverage_max_id": 11,
-                        "message_count": 2,
-                        "full_export": True,
-                    },
-                )
-
-            assert success is True
-            assert captured["content"] == "20260609 Old\n"
-            assert bytes_count == len(captured["content"].encode("utf-8"))
-            assert cache.iter_calls[0][0] == (100, 11, 11)
-            assert cache.saved_artifacts[0]["coverage_max_id"] == 11
-            assert cache.saved_artifacts[0]["message_count"] == 2
-        finally:
-            p.stop()
-
-    @pytest.mark.asyncio
-    async def test_direct_cached_response_empty_after_filter_notifies_without_upload(self, tmp_path):
-        client, p = _make_client(EXPORT_TEMP_DIR=str(tmp_path))
-        try:
-            messages = [
-                ExportedMessage(id=1, type="message", date="2026-06-09T12:00:00", text="Drop"),
-            ]
-            with patch.object(
-                client, "_send_file_path_to_user", new_callable=AsyncMock
-            ) as mock_send, patch.object(
-                client, "notify_empty_export", new_callable=AsyncMock
-            ) as mock_notify:
-                mock_notify.return_value = True
-                success, bytes_count = await client.send_cached_response_direct(
-                    SendResponsePayload(
-                        task_id="direct_empty",
-                        status="completed",
-                        messages=messages,
-                        actual_count=1,
-                        user_chat_id=42,
-                        keywords="missing",
-                    )
-                )
-
-            assert success is True
-            assert bytes_count == 0
-            mock_notify.assert_called_once()
-            mock_send.assert_not_called()
-            assert list(tmp_path.glob("tg_direct_*")) == []
-        finally:
-            p.stop()
-
-    @pytest.mark.asyncio
-    async def test_direct_cached_response_delegates_non_completed(self):
-        client, p = _make_client()
-        try:
-            with patch.object(client, "send_response", new_callable=AsyncMock) as mock_send:
-                mock_send.return_value = True
-                success, bytes_count = await client.send_cached_response_direct(
-                    SendResponsePayload(task_id="failed", status="failed", actual_count=1, messages=[])
-                )
-
-            assert success is True
-            assert bytes_count is None
-            mock_send.assert_awaited_once()
-        finally:
-            p.stop()
-
-    @pytest.mark.asyncio
-    async def test_direct_cached_response_delegates_zero_actual_count(self):
-        client, p = _make_client()
-        try:
-            with patch.object(client, "send_response", new_callable=AsyncMock) as mock_send:
-                mock_send.return_value = True
-                success, bytes_count = await client.send_cached_response_direct(
-                    SendResponsePayload(task_id="zero", status="completed", actual_count=0, messages=[])
-                )
-
-            assert success is True
-            assert bytes_count is None
-            mock_send.assert_awaited_once()
-        finally:
-            p.stop()
-
-    @pytest.mark.asyncio
-    async def test_direct_cached_response_stream_none_without_user_returns_empty(self):
-        client, p = _make_client()
-        try:
-            with patch.object(
-                client, "_stream_messages_to_cleaned_text", new_callable=AsyncMock
-            ) as mock_stream, patch.object(
-                client, "notify_empty_export", new_callable=AsyncMock
-            ) as mock_notify:
-                mock_stream.return_value = None
-                success, bytes_count = await client.send_cached_response_direct(
-                    SendResponsePayload(
-                        task_id="empty_no_user",
-                        status="completed",
-                        actual_count=1,
-                        messages=[],
-                    )
-                )
-
-            assert success is True
-            assert bytes_count == 0
-            mock_notify.assert_not_called()
-        finally:
-            p.stop()
-
-    @pytest.mark.asyncio
-    async def test_direct_cached_response_effectively_empty_notifies_and_cleans(self, tmp_path):
-        client, p = _make_client(EXPORT_TEMP_DIR=str(tmp_path))
-        try:
-            path = tmp_path / "empty.txt"
-            path.write_text("\ufeff", encoding="utf-8")
-            with patch.object(
-                client, "_stream_messages_to_cleaned_text", new_callable=AsyncMock
-            ) as mock_stream, patch.object(
-                client, "notify_empty_export", new_callable=AsyncMock
-            ) as mock_notify, patch.object(
-                client, "_send_file_path_to_user", new_callable=AsyncMock
-            ) as mock_send:
-                mock_notify.return_value = True
-                mock_stream.return_value = str(path)
-                success, bytes_count = await client.send_cached_response_direct(
-                    SendResponsePayload(
-                        task_id="effective_empty",
-                        status="completed",
-                        messages=[],
-                        actual_count=1,
-                        user_chat_id=42,
-                    )
-                )
-
-            assert success is True
-            assert bytes_count == 0
-            mock_notify.assert_awaited_once()
-            mock_send.assert_not_called()
-            assert not path.exists()
-        finally:
-            p.stop()
-
-    @pytest.mark.asyncio
-    async def test_direct_cached_response_send_failure_notifies_and_returns_false(self, tmp_path):
-        client, p = _make_client(EXPORT_TEMP_DIR=str(tmp_path))
-        try:
-            path = tmp_path / "result.txt"
-            path.write_text("20260609 hello\n", encoding="utf-8", newline="\n")
-            with patch.object(
-                client, "_stream_messages_to_cleaned_text", new_callable=AsyncMock
-            ) as mock_stream, patch.object(
-                client, "_send_file_path_to_user", new_callable=AsyncMock
-            ) as mock_send, patch.object(
-                client, "notify_user_failure", new_callable=AsyncMock
-            ) as mock_notify:
-                mock_stream.return_value = str(path)
-                mock_send.return_value = False
-                success, bytes_count = await client.send_cached_response_direct(
-                    SendResponsePayload(
-                        task_id="send_fail",
-                        status="completed",
-                        messages=[],
-                        actual_count=1,
-                        user_chat_id=42,
-                    )
-                )
-
-            assert success is False
-            assert bytes_count == len("20260609 hello\n".encode("utf-8"))
-            mock_notify.assert_awaited_once()
-            assert not path.exists()
-        finally:
-            p.stop()
-
-    @pytest.mark.asyncio
-    async def test_direct_cached_response_without_user_skips_upload(self, tmp_path):
-        client, p = _make_client(EXPORT_TEMP_DIR=str(tmp_path))
-        try:
-            path = tmp_path / "result.txt"
-            path.write_text("20260609 hello\n", encoding="utf-8", newline="\n")
-            with patch.object(
-                client, "_stream_messages_to_cleaned_text", new_callable=AsyncMock
-            ) as mock_stream, patch.object(
-                client, "_send_file_path_to_user", new_callable=AsyncMock
-            ) as mock_send:
-                mock_stream.return_value = str(path)
-                success, bytes_count = await client.send_cached_response_direct(
-                    SendResponsePayload(
-                        task_id="no_user",
-                        status="completed",
-                        messages=[],
-                        actual_count=1,
-                    )
-                )
-
-            assert success is True
-            assert bytes_count == len("20260609 hello\n".encode("utf-8"))
-            mock_send.assert_not_called()
-            assert not path.exists()
-        finally:
-            p.stop()
-
-    @pytest.mark.asyncio
-    async def test_direct_cached_response_cleanup_ignores_missing_file(self, tmp_path):
-        client, p = _make_client(EXPORT_TEMP_DIR=str(tmp_path))
-        try:
-            path = tmp_path / "result.txt"
-            path.write_text("20260609 hello\n", encoding="utf-8", newline="\n")
-
-            async def remove_before_send(*args, **kwargs):
+        async def unlink_open_file(request):
+            if request.url.path.endswith("/sendDocument"):
+                path, = tmp_path.glob("tg_direct_*.txt")
                 path.unlink()
-                return True
+                removed.append(path)
 
-            with patch.object(
-                client, "_stream_messages_to_cleaned_text", new_callable=AsyncMock
-            ) as mock_stream, patch.object(
-                client, "_send_file_path_to_user", new_callable=AsyncMock
-            ) as mock_send:
-                mock_stream.return_value = str(path)
-                mock_send.side_effect = remove_before_send
-                success, bytes_count = await client.send_cached_response_direct(
-                    SendResponsePayload(
-                        task_id="missing_cleanup",
-                        status="completed",
-                        messages=[],
-                        actual_count=1,
-                        user_chat_id=42,
-                    )
-                )
+        client._http_client.event_hooks["request"].append(unlink_open_file)
+        payload = direct_payload("disappeared", [direct_row()], user_chat_id=42)
+        assert await client.send_cached_response_direct(payload) == (False, len(b"20260609 Keep\n"))
+        assert methods(requests) == ["sendDocument", "sendMessage"]
+        assert len(removed) == 1 and not removed[0].exists()
 
-            assert success is True
-            assert bytes_count == len("20260609 hello\n".encode("utf-8"))
-            assert not path.exists()
-        finally:
-            p.stop()
+    @pytest.mark.parametrize("during_write", [False, True])
+    async def test_direct_export_rechecks_real_disk_reserve(self, java_api, tmp_path, during_write, caplog):
+        reserve = shutil.disk_usage(tmp_path).total // (1024 * 1024) + 1
 
-    @pytest.mark.asyncio
-    async def test_direct_stream_low_disk_raises_and_cleans(self, tmp_path):
-        client, p = _make_client(EXPORT_TEMP_DIR=str(tmp_path))
+        async def rows():
+            yield direct_row()
+            with worker_settings(EXPORT_MIN_FREE_DISK_MB=reserve):
+                yield direct_row(11, "x" * java_client._DISK_FREE_CHECK_INTERVAL_BYTES)
+
+        payload = direct_payload("disk", [direct_row()])
+        stream = rows()
+        if during_write:
+            payload.messages = stream
         try:
-            with patch.object(client, "_has_free_disk_for_write", return_value=False):
-                with pytest.raises(OSError):
-                    await client._stream_messages_to_cleaned_text(
-                        SendResponsePayload(
-                            task_id="low_disk",
-                            status="completed",
-                            messages=[
-                                ExportedMessage(
-                                    id=1,
-                                    type="message",
-                                    date="2026-06-09T12:00:00",
-                                    text="hello",
-                                )
-                            ],
-                            actual_count=1,
-                        )
-                    )
-
-            assert list(tmp_path.glob("tg_direct_*")) == []
+            with worker_settings(EXPORT_MIN_FREE_DISK_MB=1 if during_write else reserve):
+                with pytest.raises(OSError, match="Not enough free disk space for direct export task disk"):
+                    await java_api.send_cached_response_direct(payload)
         finally:
-            p.stop()
+            await stream.aclose()
+        assert ("Export temp disk reserve exhausted" in caplog.text) is during_write
+        assert not list(tmp_path.glob("tg_direct_*"))
 
-    @pytest.mark.asyncio
-    async def test_direct_stream_disk_exhausted_during_write_raises(self, tmp_path, monkeypatch):
-        client, p = _make_client(EXPORT_TEMP_DIR=str(tmp_path))
-        try:
-            monkeypatch.setattr(java_client, "_DISK_FREE_CHECK_INTERVAL_BYTES", 1)
-            with patch.object(client, "_has_free_disk_for_write", side_effect=[True, False]):
-                with pytest.raises(OSError):
-                    await client._stream_messages_to_cleaned_text(
-                        SendResponsePayload(
-                            task_id="disk_exhausted",
-                            status="completed",
-                            messages=[
-                                ExportedMessage(
-                                    id=1,
-                                    type="message",
-                                    date="2026-06-09T12:00:00",
-                                    text="hello",
-                                )
-                            ],
-                            actual_count=1,
-                        )
-                    )
-
-            assert list(tmp_path.glob("tg_direct_*")) == []
-        finally:
-            p.stop()
 
 # ---------- _transform_entities (static) --------------------------------
 
@@ -1742,197 +1050,102 @@ class TestSendFileToUser:
         original = [None]
         assert JavaBotClient._transform_entities("text", original) is original
 
-    async def test_small_file_path_sent_as_stream(self, tmp_path):
-        client, p = _make_client(EXPORT_TEMP_DIR=str(tmp_path))
-        try:
-            source = tmp_path / "small.txt"
-            source.write_text("small", encoding="utf-8")
+    async def test_small_file_path_sent_as_stream(self, delivery, tmp_path):
+        client, requests = delivery
+        source = tmp_path / "small.txt"
+        source.write_text("small", encoding="utf-8")
+        streams = []
 
-            with patch.object(client, "_send_single_file", new_callable=AsyncMock) as send:
-                send.return_value = True
-                result = await client._send_file_path_to_user(123, "task_1", str(source), "small.txt")
+        async def record_stream(request):
+            for field in request.stream.fields:
+                if field.name == "document":
+                    streams.append((field.file, field.file.tell()))
 
-            assert result is True
-            send.assert_called_once()
-            assert not isinstance(send.call_args.args[2], (bytes, bytearray))
-        finally:
-            p.stop()
+        client._http_client.event_hooks["request"].insert(0, record_stream)
+        assert not await client._send_file_path_to_user(42, "small", str(source), source.name)
+        assert methods(requests) == ["sendDocument"]
+        assert parts(requests[0])["document"].get_payload(decode=True) == b"small"
+        (handle, initial_offset), = streams
+        assert handle.name == str(source) and initial_offset == 0
+        assert handle.closed
 
-    async def test_part_caption_does_not_use_precomputed_total(self, tmp_path):
-        client, p = _make_client(EXPORT_TEMP_DIR=str(tmp_path))
-        try:
-            source = tmp_path / "cleaned.txt"
-            source.write_text("aa😀", encoding="utf-8")
+    @staticmethod
+    def large_source(path, full_parts):
+        block = b"x" * 4095 + b"\n"
+        cap = java_client.TELEGRAM_MAX_FILE_SIZE_BYTES
+        with path.open("wb") as stream:
+            for _ in range(cap * full_parts // len(block)):
+                stream.write(block)
+            stream.truncate(full_parts * cap - 2)
+            stream.seek(0, os.SEEK_END)
+            stream.write("😀".encode())
 
-            with patch("java_client.TELEGRAM_MAX_FILE_SIZE_BYTES", 5), \
-                 patch.object(client, "_send_single_file", new_callable=AsyncMock) as send:
-                send.return_value = True
-                result = await client._send_file_path_to_user(123, "task_1", str(source), "big.txt")
+    @pytest.mark.parametrize("number", [1, 2])
+    async def test_only_unconfirmed_parts_sent_with_exact_caption_and_username(self, delivery, tmp_path, number):
+        client, requests = delivery
+        source = tmp_path / "large.txt"
+        self.large_source(source, 1)
+        name = client._build_filename("Title", None, None, "strbypass")
+        task_id = "split_" + str(number)
+        if number == 2:
+            await client.delivery_receipt(task_id, "part1_strbypass_all.txt", 77)
+        removed = []
 
-            assert result is True
-            captions = [call.args[4] for call in send.call_args_list]
-            assert captions == ["✅ Часть 1", "✅ Часть 2"]
-            assert all("/" not in caption for caption in captions)
-        finally:
-            p.stop()
+        async def remove_in_flight(request):
+            path, = tmp_path.glob("tg_part_*.txt")
+            removed.append(path)
+            path.unlink()
 
-    async def test_file_path_larger_than_part_limit_streams_parts_and_cleans_temp_parts(self, tmp_path):
-        client, p = _make_client(EXPORT_TEMP_DIR=str(tmp_path))
-        try:
-            source = tmp_path / "cleaned.txt"
-            source.write_text("line-1\nline-2\nline-3\nline-4\n", encoding="utf-8")
+        if number == 1:
+            client._http_client.event_hooks["request"].append(remove_in_flight)
+        assert not await client._send_file_path_to_user(42, task_id, str(source), name, language="ru")
+        assert methods(requests) == ["sendDocument"]
+        body = requests[0].content
+        assert f'filename="part{number}_strbypass_all.txt"'.encode() in body[:1024]
+        assert f"✅ Часть {number}\r\n".encode() in body[:1024]
+        assert (len(removed) == 1) is (number == 1)
+        if number == 2:
+            assert parts(requests[0])["document"].get_payload(decode=True) == "😀".encode()
+        else:
+            assert len(body) > java_client.TELEGRAM_MAX_FILE_SIZE_BYTES - 2
+            assert "😀".encode() not in body
+        assert not list(tmp_path.glob("tg_part_*"))
 
-            with patch("java_client.TELEGRAM_MAX_FILE_SIZE_BYTES", 10), \
-                 patch.object(client, "_send_single_file", new_callable=AsyncMock) as send:
-                send.return_value = True
-                result = await client._send_file_path_to_user(123, "task_1", str(source), "big.txt")
+    async def test_three_confirmed_parts_recover_last_message_without_reupload(self, delivery, tmp_path):
+        client, requests = delivery
+        source = tmp_path / "three.txt"
+        self.large_source(source, 2)
+        for index in range(1, 4):
+            await client.delivery_receipt("three", f"part{index}_three.txt", 90 + index)
+        messages = []
+        assert await client._send_file_path_to_user(42, "three", str(source), source.name, messages)
+        assert messages == [93]
+        assert not requests
+        assert not list(tmp_path.glob("tg_part_*"))
 
-            assert result is True
-            assert send.call_count >= 3
-            assert all(not isinstance(call.args[2], (bytes, bytearray)) for call in send.call_args_list)
-            assert list(tmp_path.glob("tg_part_*")) == []
+    @pytest.mark.parametrize("content, limit, expected", [
+        ("😀😀😀😀", 5, ["😀"] * 4),
+        ("aa😀", 5, ["aa", "😀"]),
+        ("😀", 1, ["😀"]),
+        ("", 10, []),
+        ("line-1\nline-2\nline-3\nline-4\n", 10, ["line-1\nlin", "e-2\nline-3", "\nline-4\n"]),
+    ])
+    async def test_split_files_keep_utf8_and_exact_order(self, java_api, tmp_path, content, limit, expected):
+        source = tmp_path / "utf8.txt"
+        source.write_text(content, encoding="utf-8")
+        chunks = []
+        async for part_path in java_api._split_file_by_size(str(source), limit):
+            chunks.append(Path(part_path).read_text(encoding="utf-8"))
+            os.unlink(part_path)
+        assert chunks == expected
+        assert "".join(chunks) == content
+        assert not list(tmp_path.glob("tg_part_*"))
 
-        finally:
-            p.stop()
-
-    async def test_large_file_parts_use_resolved_username_filename(self, tmp_path):
-        client = JavaBotClient.__new__(JavaBotClient)
-        source = tmp_path / "cleaned.txt"
-        source.write_bytes(b"abcdef")
-
-        with patch("java_client.TELEGRAM_MAX_FILE_SIZE_BYTES", 5), \
-             patch("java_client.settings.EXPORT_TEMP_DIR", str(tmp_path)), \
-             patch.object(client, "_send_single_file", new_callable=AsyncMock) as send:
-            send.return_value = True
-            result = await client._send_file_path_to_user(
-                123,
-                "task_1",
-                str(source),
-                "strbypass_all.txt",
-            )
-
-        assert result is True
-        filenames = [call.args[3] for call in send.call_args_list]
-        assert filenames == ["part1_strbypass_all.txt", "part2_strbypass_all.txt"]
-
-    async def test_file_part_removed_when_telegram_upload_fails(self, tmp_path):
-        client, p = _make_client(EXPORT_TEMP_DIR=str(tmp_path))
-        try:
-            source = tmp_path / "cleaned.txt"
-            source.write_text("line-1\nline-2\nline-3\n", encoding="utf-8")
-
-            with patch("java_client.TELEGRAM_MAX_FILE_SIZE_BYTES", 10), \
-                 patch.object(client, "_send_single_file", new_callable=AsyncMock) as send:
-                send.return_value = False
-                result = await client._send_file_path_to_user(123, "task_1", str(source), "big.txt")
-
-            assert result is False
-            assert send.call_count == 1
-            assert list(tmp_path.glob("tg_part_*")) == []
-
-        finally:
-            p.stop()
-
-    async def test_file_part_cleanup_ignores_already_removed_part(self, tmp_path):
-        client, p = _make_client(EXPORT_TEMP_DIR=str(tmp_path))
-        try:
-            source = tmp_path / "cleaned.txt"
-            source.write_text("line-1\nline-2\nline-3\n", encoding="utf-8")
-
-            with patch("java_client.TELEGRAM_MAX_FILE_SIZE_BYTES", 10), \
-                 patch.object(client, "_send_single_file", new_callable=AsyncMock) as send, \
-                 patch("java_client.os.unlink", side_effect=FileNotFoundError):
-                send.return_value = False
-                result = await client._send_file_path_to_user(123, "task_1", str(source), "big.txt")
-
-            assert result is False
-            assert send.call_count == 1
-        finally:
-            p.stop()
-
-    async def test_file_split_keeps_utf8_boundaries(self, tmp_path):
-        client, p = _make_client(EXPORT_TEMP_DIR=str(tmp_path))
-        try:
-            content = "😀😀😀😀"
-            source = tmp_path / "unicode.txt"
-            source.write_text(content, encoding="utf-8")
-
-            parts = []
-            async for part_path in client._split_file_by_size(str(source), 5):
-                with open(part_path, "rb") as f:
-                    data = f.read()
-                data.decode("utf-8")
-                parts.append(data)
-                os.unlink(part_path)
-
-            assert b"".join(parts).decode("utf-8") == content
-
-        finally:
-            p.stop()
-
-    async def test_file_split_empty_source_removes_empty_part(self, tmp_path):
-        client, p = _make_client(EXPORT_TEMP_DIR=str(tmp_path))
-        try:
-            source = tmp_path / "empty.txt"
-            source.write_bytes(b"")
-
-            parts = []
-            async for part_path in client._split_file_by_size(str(source), 10):
-                parts.append(part_path)
-
-            assert parts == []
-            assert list(tmp_path.glob("tg_part_*")) == []
-        finally:
-            p.stop()
-
-    async def test_file_split_exception_cleans_current_part(self, tmp_path):
-        client, p = _make_client(EXPORT_TEMP_DIR=str(tmp_path))
-        try:
-            missing = tmp_path / "missing.txt"
-            with pytest.raises(FileNotFoundError):
-                async for _ in client._split_file_by_size(str(missing), 10):
-                    pass
-            assert list(tmp_path.glob("tg_part_*")) == []
-        finally:
-            p.stop()
-
-    async def test_file_split_rolls_to_new_part_when_utf8_char_does_not_fit(self, tmp_path):
-        client, p = _make_client(EXPORT_TEMP_DIR=str(tmp_path))
-        try:
-            content = "aa😀"
-            source = tmp_path / "rollover.txt"
-            source.write_text(content, encoding="utf-8")
-
-            parts = []
-            async for part_path in client._split_file_by_size(str(source), 5):
-                with open(part_path, "rb") as f:
-                    data = f.read()
-                data.decode("utf-8")
-                parts.append(data)
-                os.unlink(part_path)
-
-            assert b"".join(parts).decode("utf-8") == content
-        finally:
-            p.stop()
-
-    async def test_file_split_keeps_single_utf8_char_intact_when_limit_is_tiny(self, tmp_path):
-        client, p = _make_client(EXPORT_TEMP_DIR=str(tmp_path))
-        try:
-            content = "😀"
-            source = tmp_path / "tiny-limit.txt"
-            source.write_text(content, encoding="utf-8")
-
-            parts = []
-            async for part_path in client._split_file_by_size(str(source), 1):
-                with open(part_path, "rb") as f:
-                    data = f.read()
-                data.decode("utf-8")
-                parts.append(data)
-                os.unlink(part_path)
-
-            assert b"".join(parts).decode("utf-8") == content
-        finally:
-            p.stop()
+    async def test_file_split_exception_cleans_current_part(self, java_api, tmp_path):
+        missing = tmp_path / "missing.txt"
+        with pytest.raises(FileNotFoundError):
+            await anext(java_api._split_file_by_size(str(missing), 10))
+        assert not list(tmp_path.glob("tg_part_*"))
 
     async def test_utf8_char_width_detects_sequence_length(self):
         assert JavaBotClient._utf8_char_width("A".encode("utf-8")[0]) == 1
@@ -1945,161 +1158,95 @@ class TestSendFileToUser:
 
 @pytest.mark.asyncio
 class TestNotifyUserFailure:
-    async def test_only_confirmed_manual_failure_replaces_progress_card(self):
-        import json
-        client, patcher = _make_client()
-        try:
-            task = "export_1234567890abcdef"
-            client.bot_rate_redis = AsyncMock()
-            client._post = AsyncMock(side_effect=[
-                MagicMock(status_code=200, json=lambda: {"ok": False}),
-                MagicMock(status_code=200, json=lambda: {"ok": True, "result": {"message_id": 78}}),
-                MagicMock(status_code=200, json=lambda: {"ok": True, "result": {"message_id": 79}}),
-            ])
-            assert not await client.notify_user_failure(42, task, "failed")
-            assert await client.notify_user_failure(42, "sub_1234567890abcdef", "failed")
-            client.bot_rate_redis.set.assert_not_awaited()
-            assert await client.notify_user_failure(42, task, "failed", language="en")
-            data = client._post.call_args.kwargs["data"]
-            button = json.loads(data["reply_markup"])["inline_keyboard"][0][0]
-            assert button == {"text": "Choose period", "callback_data": "range_again:" + task}
-            client.bot_rate_redis.set.assert_awaited_once_with("failure_notice:" + task, "42", ex=86400)
-        finally:
-            patcher.stop()
+    async def test_only_confirmed_manual_failure_replaces_progress_card(self, delivery):
+        from scheduled_delivery import confirmed_message_ids
 
-    async def test_sends_localized_failure_and_task_id_without_raw_error(self):
-        client, p = _make_client()
-        try:
-            client._http_client.post = AsyncMock(return_value=MagicMock(status_code=200, json=lambda: {"ok": True, "result": {"message_id": 42}}))
+        client, requests = delivery
+        redis = client.delivery_receipt.__self__.control_redis
+        client.bot_rate_redis = redis
+        manual = "export_1234567890abcdef"
+        subscription = "sub_1234567890abcdef"
+        key = "failure_notice:" + manual
+        await redis.delete(key, "failure_notice:" + subscription)
+        assert not await client.notify_user_failure(42, manual, "failed", language="en")
+        assert methods(requests) == ["sendMessage"]
+        data = form(requests[0])
+        assert data["text"] == "❌ Export failed. Please try again. Task: " + manual
+        assert json.loads(data["reply_markup"]) == {"inline_keyboard": [[{
+            "text": "Choose period", "callback_data": "range_again:" + manual,
+        }]]}
+        assert await redis.exists(key) == 0
+        assert not await java_client.record_failure_notice(redis, manual, 42, None)
+        assert await redis.exists(key) == 0
+        ids = confirmed_message_ids(200, {"ok": True, "result": {"message_id": 17}}, 1)
+        assert ids == [17]
+        assert await java_client.record_failure_notice(redis, subscription, 42, ids[0])
+        assert await redis.exists("failure_notice:" + subscription) == 0
+        assert await java_client.record_failure_notice(redis, manual, 42, ids[0])
+        assert await redis.get(key) == "42"
+        assert 86395 <= await redis.ttl(key) <= 86400
 
-            assert await client.notify_user_failure(123, "task_1", "Chat not accessible") is True
-
-            client._http_client.post.assert_called_once()
-            call_args = client._http_client.post.call_args
-            data = call_args[1]["data"]
-            assert data["chat_id"] == 123
-            assert "task_1" in data["text"]
-            assert "Не удалось завершить экспорт" in data["text"]
-            assert "Chat not accessible" not in data["text"]
-        finally:
-            p.stop()
-
-    async def test_private_chat_forbidden_uses_short_neutral_message(self):
-        client, p = _make_client()
-        try:
-            client._http_client.post = AsyncMock(return_value=MagicMock(status_code=200))
-
-            await client.notify_user_failure(
-                123,
-                "task_1",
-                "Экспорт приватных чатов, личных диалогов и приватных каналов недоступен",
-                "PRIVATE_CHAT_FORBIDDEN",
-            )
-
-            client._http_client.post.assert_called_once()
-            data = client._http_client.post.call_args[1]["data"]
-            assert data["text"] == "⛔ Экспорт приватных чатов, личных диалогов и приватных каналов недоступен"
-            assert "task_1" not in data["text"]
-            assert "Reason" not in data["text"]
-        finally:
-            p.stop()
-
-    async def test_swallows_http_errors(self):
-        client, p = _make_client()
-        try:
-            client._http_client.post = AsyncMock(side_effect=Exception("connection refused"))
-            # Must not raise
-            assert await client.notify_user_failure(123, "task_1", "err") is False
-        finally:
-            p.stop()
-
-    async def test_reports_rejected_notification(self):
-        client, p = _make_client()
-        try:
-            client._post = AsyncMock(return_value=MagicMock(status_code=429))
-            assert await client.notify_user_failure(123, "task_1", "err") is False
-        finally:
-            p.stop()
+    @pytest.mark.parametrize("code,expected", [
+        (None, "❌ Не удалось завершить экспорт. Попробуйте снова. Задача: task_1"),
+        ("PRIVATE_CHAT_FORBIDDEN", "⛔ Экспорт приватных чатов, личных диалогов и приватных каналов недоступен"),
+    ])
+    async def test_send_failure_never_exposes_private_details(self, delivery, code, expected, caplog):
+        client, requests = delivery
+        assert not await client.notify_user_failure(123, "task_1", "Chat not accessible", error_code=code)
+        assert methods(requests) == ["sendMessage"]
+        assert form(requests[0]) == {"chat_id": "123", "text": expected}
+        assert "Failed to notify user 123 about failure" in caplog.text
 
 
-# ---------- notify_empty_export + _format_period ------------------------
+@pytest.mark.parametrize("status,body", [
+    (400, {"ok": True, "result": {"message_id": 15}}),
+    (200, {"ok": False, "result": {"message_id": 15}}),
+    (200, {"ok": True, "result": {}}),
+    (200, {"ok": True, "result": {"message_id": True}}),
+    (200, {"ok": True, "result": {"message_id": 0}}),
+    (200, {"ok": True, "result": {"message_id": -1}}),
+    (200, {"ok": True, "result": {"message_id": "42"}}),
+    (200, None),
+])
+def test_rejected_or_malformed_notice_cannot_confirm_delivery(status, body):
+    from scheduled_delivery import confirmed_message_ids
+
+    assert confirmed_message_ids(status, body, 1) is None
+
 
 @pytest.mark.asyncio
 class TestNotifyEmptyExport:
-
     @pytest.mark.parametrize("task,expected_button", [
         ("export_0123456789abcdef", True), ("sub_0123456789abcdef", False), ("api_job", False),
     ])
-    async def test_empty_result_offers_date_selection_only_for_interactive_exports(self, task, expected_button):
-        import json
+    async def test_date_selection_only_for_interactive_exports(self, delivery, task, expected_button):
+        client, requests = delivery
+        assert not await client.notify_empty_export(123, task, "2026-01-02", "2026-01-03", language="en")
+        assert methods(requests) == ["sendMessage"]
+        data = form(requests[0])
+        assert data["chat_id"] == "123"
+        assert "No messages were found" in data["text"]
+        assert "2026-01-02" in data["text"] and "2026-01-03" in data["text"]
+        if expected_button:
+            assert json.loads(data["reply_markup"]) == {"inline_keyboard": [[{
+                "text": "Choose period", "callback_data": "range_again:" + task,
+            }]]}
+        else:
+            assert "reply_markup" not in data
 
-        client, patcher = _make_client()
-        try:
-            client._post = AsyncMock(return_value=MagicMock(
-                status_code=200, json=lambda: {"ok": True, "result": {"message_id": 7}}))
-            assert await client.notify_empty_export(123, task, "2026-01-02", "2026-01-03", language="en")
-            data = client._post.call_args.kwargs["data"]
-            if expected_button:
-                assert json.loads(data["reply_markup"]) == {"inline_keyboard": [[{
-                    "text": "Choose period", "callback_data": "range_again:" + task,
-                }]]}
-            else:
-                assert "reply_markup" not in data
-        finally:
-            patcher.stop()
-
-    async def test_sends_friendly_sendmessage_with_period(self):
-        client, p = _make_client()
-        try:
-            client._http_client.post = AsyncMock(return_value=MagicMock(status_code=200))
-
-            await client.notify_empty_export(
-                123, "task_1", "2026-04-14", "2026-04-15"
-            )
-
-            client._http_client.post.assert_called_once()
-            call_args = client._http_client.post.call_args
-            url = call_args[0][0]
-            data = call_args[1]["data"]
-            assert "/sendMessage" in url
-            assert data["chat_id"] == 123
-            assert "не найдено" in data["text"]
-            # Формат периода: "2026-04-14 — 2026-04-15"
-            assert "2026-04-14" in data["text"]
-            assert "2026-04-15" in data["text"]
-            # Не должно быть префикса "Export failed" — это не ошибка
-            assert "Export failed" not in data["text"]
-
-        finally:
-            p.stop()
-
-    async def test_without_dates_omits_period_prefix(self):
-        # Экспорт без date-фильтра: не должно быть "За выбранный период".
-        client, p = _make_client()
-        try:
-            client._http_client.post = AsyncMock(return_value=MagicMock(status_code=200))
-
-            await client.notify_empty_export(123, "task_1", None, None)
-
-            data = client._http_client.post.call_args[1]["data"]
-            assert "не найдено" in data["text"]
-            assert "За выбранный период" not in data["text"]
+    @pytest.mark.parametrize("start,end", [("2026-04-14", "2026-04-15"), (None, None)])
+    async def test_localized_period_and_failed_delivery(self, delivery, start, end, caplog):
+        client, requests = delivery
+        assert not await client.notify_empty_export(123, "task_1", start, end)
+        assert methods(requests) == ["sendMessage"]
+        data = form(requests[0])
+        assert data["chat_id"] == "123"
+        assert "не найдено" in data["text"] and "Export failed" not in data["text"]
+        if start:
+            assert start in data["text"] and end in data["text"]
+        else:
             assert "выбранный период" not in data["text"]
-        finally:
-            p.stop()
-
-    async def test_swallows_http_errors(self):
-        client, p = _make_client()
-        try:
-            client._http_client.post = AsyncMock(
-                side_effect=Exception("connection refused")
-            )
-            # Must not raise
-            await client.notify_empty_export(
-                123, "task_1", "2026-04-14", "2026-04-15"
-            )
-        finally:
-            p.stop()
+        assert "Failed to notify user 123 about empty export" in caplog.text
 
 
 class TestFormatPeriod:
@@ -2134,99 +1281,40 @@ class TestFormatPeriod:
 
 @pytest.mark.asyncio
 class TestUpdateQueuePosition:
-    async def test_sends_position_message(self):
-        client, p = _make_client()
-        try:
-            client._http_client.post = AsyncMock(return_value=MagicMock(status_code=200))
-
+    @pytest.mark.parametrize("position,expected", [
+        (2, "🕐 Вы в очереди: позиция 2/5. Ожидайте..."),
+        (0, "⏳ Ваш экспорт начался..."),
+    ])
+    async def test_queue_edit_keeps_task_specific_cancel_button(self, delivery, position, expected, caplog):
+        client, requests = delivery
+        with caplog.at_level("DEBUG", logger=java_client.__name__):
             await client.update_queue_position(
-                user_chat_id=123, msg_id=456, position=2, total=5
+                123, 456, position, 5, task_id="export_abc", cancel_button_text="Cancel export", language="ru",
             )
+        assert methods(requests) == ["editMessageText"]
+        data = form(requests[0])
+        assert json.loads(data.pop("reply_markup")) == {"inline_keyboard": [[{
+            "text": "Cancel export", "callback_data": "cancel_export:export_abc",
+        }]]}
+        assert data == {"chat_id": "123", "message_id": "456", "text": expected}
+        assert "Failed to update queue position:" in caplog.text
 
-            client._http_client.post.assert_called_once()
-            call_args = client._http_client.post.call_args
-            assert "editMessageText" in call_args[0][0]
-            data = call_args[1]["data"]
-            assert data["chat_id"] == 123
-            assert data["message_id"] == 456
-            assert "2" in data["text"]
-            assert "5" in data["text"]
-        finally:
-            p.stop()
-
-    async def test_sends_started_message_when_position_zero(self):
-        client, p = _make_client()
-        try:
-            client._http_client.post = AsyncMock(return_value=MagicMock(status_code=200))
-
+    async def test_worker_queue_edit_uses_authenticated_java_route(self, delivery, real_java_service, caplog):
+        client, requests = delivery
+        statuses = TestUploadFileToJava.observe_responses(client)
+        with caplog.at_level("DEBUG", logger=java_client.__name__):
             await client.update_queue_position(
-                user_chat_id=123, msg_id=456, position=0, total=0
+                123, 456, 2, 5, task_id="export_abc", cancel_button_text="Cancel export", bot_user_id=42,
             )
+        assert [r.url.path for r in requests] == ["/api/worker/queue-position"]
+        assert requests[0].headers["X-API-Key"] == real_java_service[1]
+        assert form(requests[0]) == {
+            "taskId": "export_abc", "userId": "42", "chatId": "123", "messageId": "456",
+            "position": "2", "total": "5", "cancelButtonText": "Cancel export",
+        }
+        assert statuses == [503]  # No bot is registered in the Java process.
+        assert "Failed to update queue position through Java" in caplog.text
 
-            data = client._http_client.post.call_args[1]["data"]
-            # Реальный текст в коде: "⏳ Ваш экспорт начался..."
-            assert "начался" in data["text"]
-        finally:
-            p.stop()
-
-    async def test_queue_edit_keeps_task_specific_cancel_button(self):
-        client, p = _make_client()
-        try:
-            client._http_client.post = AsyncMock(return_value=MagicMock(status_code=200))
-
-            await client.update_queue_position(
-                user_chat_id=123, msg_id=456, position=2, total=5,
-                task_id="export_abc", cancel_button_text="Cancel export",
-            )
-
-            data = client._http_client.post.call_args.kwargs["data"]
-            markup = json.loads(data["reply_markup"])
-            assert markup["inline_keyboard"][0][0]["text"] == "Cancel export"
-            assert markup["inline_keyboard"][0][0]["callback_data"] == "cancel_export:export_abc"
-        finally:
-            p.stop()
-
-    async def test_worker_queue_edit_uses_authenticated_java_route(self):
-        client, p = _make_client()
-        try:
-            response = MagicMock(status_code=204)
-            response.raise_for_status = MagicMock()
-            client._http_client.post = AsyncMock(return_value=response)
-
-            await client.update_queue_position(
-                user_chat_id=123, msg_id=456, position=2, total=5,
-                task_id="export_abc", bot_user_id=42,
-                cancel_button_text="Cancel export",
-            )
-
-            args, kwargs = client._http_client.post.call_args
-            assert args[0].endswith("/api/worker/queue-position")
-            assert kwargs["data"] == {
-                "taskId": "export_abc",
-                "userId": 42,
-                "chatId": 123,
-                "messageId": 456,
-                "position": 2,
-                "total": 5,
-                "cancelButtonText": "Cancel export",
-            }
-            assert kwargs["headers"] == client._java_api_headers()
-            response.raise_for_status.assert_called_once()
-        finally:
-            p.stop()
-
-    async def test_handles_http_error_gracefully(self):
-        client, p = _make_client()
-        try:
-            client._http_client.post = AsyncMock(side_effect=Exception("connection refused"))
-            # Must not raise
-            await client.update_queue_position(
-                user_chat_id=123, msg_id=456, position=1, total=3
-            )
-        finally:
-            p.stop()
-
-# ---------- ProgressTracker ---------------------------------------------
 
 @pytest.mark.asyncio
 class TestProgressTracker:
@@ -2611,12 +1699,12 @@ class TestProgressTracker:
             p.stop()
 
     async def test_create_progress_tracker_with_topic_name(self):
-        client, p = _make_client()
+        client = JavaBotClient()
         try:
             tracker = client.create_progress_tracker(123, "task_1", topic_name="Мой топик")
             assert tracker._topic_name == "Мой топик"
         finally:
-            p.stop()
+            await client.aclose()
 
 
 # ======================================================================
@@ -3367,8 +2455,7 @@ async def test_missing_bot_token_cannot_confirm_a_telegram_delivery(tmp_path, ro
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("removal", ["cap", "reconfigured_cap", "date_refresh", "ttl", "legacy_trim"])
-async def test_full_export_never_extends_a_prefix_missing_from_refreshed_history(tmp_path, removal):
-    from pathlib import Path
+async def test_full_export_never_extends_a_prefix_missing_from_refreshed_history(tmp_path, removal, delivery):
     from message_cache import MessageCache
 
     cache = MessageCache(
@@ -3377,90 +2464,110 @@ async def test_full_export_never_extends_a_prefix_missing_from_refreshed_history
         artifact_dir=str(tmp_path / "artifacts"), artifact_min_bytes=1,
     )
     await cache.initialize()
-    client, config_patch = _make_client(EXPORT_TEMP_DIR=str(tmp_path))
-    delivered = []
-
-    async def capture(chat_id, task_id, file_path, filename):
-        delivered.append(Path(file_path).read_text(encoding="utf-8"))
-        return True
+    client, requests = delivery
 
     def rows(*ids):
         return [ExportedMessage(id=i, type="message", date=f"2025-01-0{i}T12:00:00", text=f"row-{i}")
                 for i in ids]
 
-    async def send(high):
+    async def send(high, expected):
         count = await cache.count_messages(100, 0, high, topic_id=7)
-        payload = SendResponsePayload(task_id=f"export_{high}", status="completed", messages=_raising_messages(),
-                                      actual_count=count, user_chat_id=42, chat_title="History")
+        spool = _JsonlMessageIterator(tmp_path / "unopened.jsonl")
+        payload = SendResponsePayload(task_id=f"history_{removal}_{high}", status="completed",
+                                      messages=spool, actual_count=count, user_chat_id=42, chat_title="History")
         context = dict(chat_id=100, topic_id=7, range_type="id", low_id=0, high_id=high,
                        coverage_max_id=high, message_count=count, full_export=True)
-        sent, _ = await client.send_cached_response_direct(payload, cache=cache, cache_context=context)
-        assert sent
+        if high == 4:
+            assert await client.send_cached_response_direct(payload, cache, context) == (False, len(expected))
+            assert methods(requests) == ["sendDocument", "sendMessage"]
+            assert parts(requests[0])["document"].get_payload(decode=True) == expected
+            requests.clear()
+        await client.delivery_receipt(payload.task_id, "History_all.txt", high)
+        assert await client.send_cached_response_direct(payload, cache, context) == (True, len(expected))
+        assert not requests
+        assert not spool._closed and spool._file is None
+        artifact = await cache.get_full_export_artifact(100, 7, high, count)
+        assert artifact is not None
+        assert Path(artifact[0]).read_bytes() == expected
 
     try:
-        with patch.object(client, "_send_file_path_to_user", side_effect=capture):
-            async with cache.protect_export(100, 7):
-                await cache.store_messages(100, rows(1, 2, 3), topic_id=7)
-                await send(3)
-                assert await cache.get_full_export_artifact(100, 7, 3, 3)
-                assert "row-1" in delivered[0]
-            if removal == "reconfigured_cap":
-                cache.max_messages_per_chat = 2
-                await cache.evict_if_needed()
-            elif removal == "date_refresh":
-                from datetime import datetime, timezone
-                day = datetime(2025, 1, 1, 12, tzinfo=timezone.utc)
-                await cache.begin_date_refresh(100, 7, day, day)
-                await cache.finish_date_refresh(100, 7)
-            elif removal == "ttl":
-                cache.ttl = 3600
-                await cache._db.execute("UPDATE chat_meta SET last_accessed=0")
-                await cache._db.commit()
-                await cache.evict_if_needed()
-                assert await cache.get_full_export_artifact(100, 7, 3, 3) is None
-                await cache.store_messages(100, rows(2, 3), topic_id=7)
+        async with cache.protect_export(100, 7):
+            await cache.store_messages(100, rows(1, 2, 3), topic_id=7)
+            await send(3, b"20250101 row-1\n20250102 row-2\n20250103 row-3\n")
+        if removal == "reconfigured_cap":
+            cache.max_messages_per_chat = 2
+            await cache.evict_if_needed()
+        elif removal == "date_refresh":
+            from datetime import datetime, timezone
+            day = datetime(2025, 1, 1, 12, tzinfo=timezone.utc)
+            await cache.begin_date_refresh(100, 7, day, day)
+            await cache.finish_date_refresh(100, 7)
+        elif removal == "ttl":
+            cache.ttl = 3600
+            await cache._db.execute("UPDATE chat_meta SET last_accessed=0")
+            await cache._db.commit()
+            await cache.evict_if_needed()
+            assert await cache.get_full_export_artifact(100, 7, 3, 3) is None
+            await cache.store_messages(100, rows(2, 3), topic_id=7)
 
-            async with cache.protect_export(100, 7):
-                assert await cache.count_messages(100, 1, 1, topic_id=7) == 0
-                # One new post, and the newly read historical gap is now empty.
-                await cache.store_messages(100, rows(4), topic_id=7)
-                if removal != "legacy_trim":
-                    await cache.mark_id_range_checked(100, 1, 1, topic_id=7)
-                    assert await cache.get_latest_full_export_artifact(100, 7, 4, 3) is None
-                await send(4)
-                assert delivered[1] == "20250102 row-2\n20250103 row-3\n20250104 row-4\n"
+        async with cache.protect_export(100, 7):
+            assert await cache.count_messages(100, 1, 1, topic_id=7) == 0
+            # One new post, and the newly read historical gap is now empty.
+            await cache.store_messages(100, rows(4), topic_id=7)
+            if removal != "legacy_trim":
+                await cache.mark_id_range_checked(100, 1, 1, topic_id=7)
+                assert await cache.get_latest_full_export_artifact(100, 7, 4, 3) is None
+            await send(4, b"20250102 row-2\n20250103 row-3\n20250104 row-4\n")
     finally:
-        config_patch.stop()
         await cache.close()
 
 
-@pytest.mark.parametrize("fail_at", ["initial", "append", "never"])
-async def test_incremental_reserve_is_rechecked_before_writing_a_large_row(tmp_path, monkeypatch, fail_at):
-    from types import SimpleNamespace
-    from pathlib import Path
-
-    base = tmp_path / "existing.txt"
-    base.write_bytes(b"first")
-    cache = _LineCache(lines=[None, "next row"], latest_artifact=(str(base), 5, 10, 1))
-    context = {"chat_id": 100, "topic_id": 0, "coverage_max_id": 11, "message_count": 2}
-    client, patcher = _make_client(EXPORT_TEMP_DIR=str(tmp_path))
-    monkeypatch.setattr(java_client, "_DISK_FREE_CHECK_INTERVAL_BYTES", 8)
-    checks = MagicMock(side_effect=[fail_at != "initial", fail_at != "append"])
-    monkeypatch.setattr(client, "_has_free_disk_for_write", checks)
+async def wait_for_extension(task, tmp_path, minimum):
     try:
-        request = client._try_extend_full_export_artifact(SimpleNamespace(task_id="copy"), cache, context)
+        async with asyncio.timeout(15):
+            while not task.done():
+                if any(path.stat().st_size >= minimum for path in tmp_path.glob("tg_direct_inc_*")):
+                    return
+                await asyncio.sleep(0)
+    except TimeoutError:
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+        raise
+    await task
+    pytest.fail(f"Extension finished without a visible write of {minimum} bytes")
+
+
+@pytest.mark.parametrize("fail_at", ["initial", "append", "never"])
+async def test_incremental_reserve_is_rechecked_before_writing_a_large_row(tmp_path, fail_at, direct_cache, java_api):
+    unit = 1024 * 1024
+    base = tmp_path / "existing.txt"
+    prefix = b"x" * unit
+    base.write_bytes(prefix)
+    # Each formatted row occupies exactly 4 KiB, including date, space and newline.
+    text = "t" * (4096 - 10)
+    count = java_client._DISK_FREE_CHECK_INTERVAL_BYTES // 4096
+    rows = [direct_row(10)] + [direct_row(i, text) for i in range(11, 11 + count)]
+    assert await direct_cache.store_messages(100, rows) == len(rows)
+    assert await direct_cache.save_full_export_artifact(100, 0, 10, 1, str(base)) is not None
+    reserve = shutil.disk_usage(tmp_path).total // unit + 1
+    with worker_settings(EXPORT_MIN_FREE_DISK_MB=reserve if fail_at == "initial" else 1) as settings:
+        task = asyncio.create_task(java_api._try_extend_full_export_artifact(
+            direct_payload("copy", rows), direct_cache, full_context(rows[-1].id, len(rows))
+        ))
+        if fail_at == "append":
+            await wait_for_extension(task, tmp_path, len(prefix))
+            settings.EXPORT_MIN_FREE_DISK_MB = reserve
         if fail_at == "never":
-            result = Path(await request)
-            assert result.read_bytes() == b"first\nnext row\n"
+            result = Path(await task)
+            assert result.read_bytes() == prefix + b"\n" + (b"20260609 " + text.encode() + b"\n") * count
             result.unlink()
         else:
-            with pytest.raises(OSError):
-                await request
-        assert checks.call_count == (1 if fail_at == "initial" else 2)
-        assert base.read_bytes() == b"first"
-        assert not list(tmp_path.glob("tg_direct_inc_*"))
-    finally:
-        patcher.stop()
+            reason = ("Not enough free disk space to extend export" if fail_at == "initial"
+                      else "Export extension exhausted the disk reserve")
+            with pytest.raises(OSError, match=reason):
+                await task
+    assert base.read_bytes() == prefix
+    assert not list(tmp_path.glob("tg_direct_inc_*"))
 
 
 @pytest.mark.parametrize("content", ["abcdef", "abcdёж"])
@@ -3512,37 +2619,34 @@ async def test_only_the_last_confirmed_part_commits_the_entire_document(tmp_path
 
 
 @pytest.mark.parametrize("stage", ["copy_prefix", "append_rows", "split", "scan_blank"])
-async def test_local_file_scans_observe_queued_stop_and_discard_partial_output(tmp_path, stage):
-    import asyncio
-    from types import SimpleNamespace
-
-    client, patcher = _make_client(EXPORT_TEMP_DIR=str(tmp_path))
+async def test_local_file_scans_observe_queued_stop_and_discard_partial_output(tmp_path, stage, direct_cache, java_api):
     src = tmp_path / "original.txt"
     data = {"copy_prefix": b"x" * (2 * 1024 * 1024), "append_rows": b"prefix\n",
             "split": b"m\n" * 4096, "scan_blank": b" " * (2 * 1024 * 1024)}[stage]
     src.write_bytes(data)
     published_parts = []
 
-    async def work():
-        if stage in ("copy_prefix", "append_rows"):
-            cache = _LineCache(lines=[None] * 4096 if stage == "append_rows" else [],
-                               latest_artifact=(str(src), len(data), 10, 1))
-            context = dict(chat_id=100, topic_id=0, coverage_max_id=11, message_count=2)
-            return await client._try_extend_full_export_artifact(SimpleNamespace(task_id="resume"), cache, context)
-        if stage == "scan_blank":
-            return await client._file_is_effectively_empty(str(src))
-        async for part in client._split_file_by_size(str(src), len(data) + 1):
+    async def split():
+        async for part in java_api._split_file_by_size(str(src), len(data) + 1):
             published_parts.append(part)
             os.unlink(part)
 
-    try:
-        task = asyncio.create_task(work())
-        # The scan begins first; stopping it must NOT require finishing the entire file.
+    if stage in ("copy_prefix", "append_rows"):
+        direct_cache.artifact_max_bytes = 4 * 1024 * 1024
+        rows = [direct_row(i, "tail") for i in range(10, 4107 if stage == "append_rows" else 12)]
+        assert await direct_cache.store_messages(100, rows) == len(rows)
+        assert await direct_cache.save_full_export_artifact(100, 0, 10, 1, str(src)) is not None
+        task = asyncio.create_task(java_api._try_extend_full_export_artifact(
+            direct_payload("resume", rows), direct_cache, full_context(rows[-1].id, len(rows))
+        ))
+        await wait_for_extension(task, tmp_path, 1024 * 1024 if stage == "copy_prefix" else len(data) + 1)
+        assert task.cancel()
+    else:
+        task = asyncio.create_task(java_api._file_is_effectively_empty(str(src)) if stage == "scan_blank" else split())
         asyncio.get_running_loop().call_soon(task.cancel)
-        with pytest.raises(asyncio.CancelledError):
-            await task
-        assert published_parts == []
-        assert list(tmp_path.iterdir()) == [src]
-        assert src.read_bytes() == data
-    finally:
-        patcher.stop()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert published_parts == []
+    assert not list(tmp_path.glob("tg_direct_inc_*"))
+    assert not list(tmp_path.glob("tg_part_*"))
+    assert src.read_bytes() == data

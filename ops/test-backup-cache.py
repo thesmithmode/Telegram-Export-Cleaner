@@ -355,6 +355,23 @@ exec /usr/bin/rm "$@"
                 self.assertEqual(list(self.backups.glob("worker-journals-*.tar")), archives)
                 self.assertEqual(archives[0].read_bytes(), original)
 
+    def test_link_to_another_valid_journal_preserves_the_previous_checkpoint(self):
+        journal = self.cache.with_name("scheduled-delivery.db")
+        ScheduledDeliveryJournal(journal)
+        first = self.backup()
+        self.assertEqual(first.returncode, 0, first.stderr)
+        previous = next(self.backups.glob("worker-journals-*.tar"))
+        data = previous.read_bytes()
+        other = self.root / "other.db"
+        ScheduledDeliveryJournal(other)
+        journal.unlink()
+        journal.symlink_to(other)
+        result = self.backup()
+        self.assertNotEqual(result.returncode, 0, result.stdout)
+        self.assertIn("expected worker journal file", result.stderr)
+        self.assertEqual(list(self.backups.glob("worker-journals-*.tar")), [previous])
+        self.assertEqual(previous.read_bytes(), data)
+
     def test_valid_sqlite_with_wrong_journal_identity_keeps_last_restorable_set(self):
         parts = self.cache.with_name("scheduled-delivery.db")
         finals = self.cache.with_name("delivery-finalizations.db")

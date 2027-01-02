@@ -139,24 +139,71 @@ public final class RecapRouter {
         return generate(instruction, export, checkActive, routes.size() - 1);
     }
 
-    private String generate(String instruction, String export, Runnable checkActive, int limit) {
-        for (int i = 0; i < limit; i++) {
+    final class Attempts {
+        private final int limit;
+        private int index;
+        private boolean completed;
+        private int invocations;
+
+        private Attempts(int limit) {
+            this.limit = limit;
+        }
+
+        String provider() {
+            if (completed || index >= limit) throw new IllegalStateException("Recap attempts completed");
+            return routes.get(index).adapter.id();
+        }
+
+        String next(Runnable checkActive) {
             checkActive.run();
-            String answer;
-            try {
-                answer = routes.get(i).invoke(instruction, export);
-            } catch (AiProviders.Failure failure) {
-                if (i == limit - 1 || !canFallBack(failure.error())) {
-                    throw failure;
-                }
-                continue;
+            String selected = provider();
+            invocations++;
+            return selected;
+        }
+
+        int invocations() { return invocations; }
+
+        int count() {
+            return index + 1;
+        }
+
+        void failed(AiProviders.Failure failure) {
+            if (completed || index >= limit) throw new IllegalStateException("Recap attempts completed");
+            if (index == limit - 1 || !canFallBack(failure.error())) {
+                completed = true;
+                throw failure;
             }
+            index++;
+        }
+
+        String succeeded(String answer) {
+            if (completed || index >= limit) throw new IllegalStateException("Recap attempts completed");
+            completed = true;
             if (answer == null || answer.isBlank() || containsSecret(answer)) {
                 throw new AiProviders.Failure(AiProviders.Error.RESPONSE);
             }
             return answer;
         }
-        throw new IllegalStateException("Missing terminal recap route");
+    }
+
+    Attempts attempts(boolean freeOnly) {
+        if (freeOnly && !hasFree()) throw new AiProviders.Failure(AiProviders.Error.MODEL);
+        return new Attempts(freeOnly ? routes.size() - 1 : routes.size());
+    }
+
+    private String generate(String instruction, String export, Runnable checkActive, int limit) {
+        var attempts = new Attempts(limit);
+        while (true) {
+            attempts.next(checkActive);
+            String answer;
+            try {
+                answer = routes.get(attempts.index).invoke(instruction, export);
+            } catch (AiProviders.Failure failure) {
+                attempts.failed(failure);
+                continue;
+            }
+            return attempts.succeeded(answer);
+        }
     }
 
     private static boolean canFallBack(AiProviders.Error error) {

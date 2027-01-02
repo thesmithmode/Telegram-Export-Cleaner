@@ -130,6 +130,64 @@ return "unknown"
   esac
 }
 
+queue_guard_acquire_fence() {
+  fence_start=$SECONDS
+  if [[ $(redis CLIENT PAUSE 20000 WRITE) != OK ]]; then
+    log "could not acquire the temporary Redis write fence; refusing rollout"
+    return 1
+  fi
+  fence=1
+  if [[ $(snapshot) != idle ]]; then
+    log "work appeared before the release fence; existing services left running"
+    return 1
+  fi
+}
+
+queue_guard_verify_post_stop() {
+  if [[ $(snapshot) != idle ]] || (( SECONDS - fence_start >= 19 )); then
+    log "could not verify queue ownership after worker stop; refusing rollout"
+    return 1
+  fi
+  safe_to_restart=1
+}
+
+queue_guard_is_never_started() {
+  [[ $1 == 'created 0001-01-01T00:00:00Z' ]]
+}
+
+queue_guard_stop_worker() {
+  if [[ $worker_state == created ]]; then
+    status=$(timeout 3s docker inspect --format '{{.State.Status}} {{.State.StartedAt}}' "$worker") || return 1
+    queue_guard_is_never_started "$status" || { log "worker may have started"; return 1; }
+  else
+    stop_attempted=1
+    if ! timeout 10s docker stop --time 6 "$worker" >/dev/null; then
+      log "could not confirm worker stopped"
+      return 1
+    fi
+  fi
+}
+
+queue_guard_verify_worker_disconnected() {
+  local clients client_check
+  [[ -n "$worker_addresses" ]] || return 0
+  if ! clients=$(redis CLIENT LIST TYPE NORMAL); then
+    log "could not verify that the previous worker disconnected from Redis"
+    return 1
+  fi
+  if python3 "$1" clients "$worker_addresses" <<<"$clients"; then
+    return 0
+  else
+    client_check=$?
+    if (( client_check == 3 )); then
+      log "a previous worker connection is still present; refusing replacement"
+    else
+      log "could not interpret the Redis client list; refusing replacement"
+    fi
+    return 1
+  fi
+}
+
 # Query succeeded + all three absent is distinct from a Docker daemon error
 # or an incomplete stack. Match exact names from docker-compose.prod.yml.
 if ! containers=$(timeout 3s docker ps -a --no-trunc --format '{{.Names}} {{.ID}}'); then
@@ -172,38 +230,8 @@ case "$worker_state" in
       log "could not inspect the live worker and Redis network attachments"
       exit 1
     fi
-    if ! worker_addresses=$(python3 - "$worker_networks" "$redis_networks" <<'PYADDR'
-import sys
-from ipaddress import ip_address
-
-def addresses(raw):
-    result = {}
-    for entry in raw.splitlines():
-        network, ipv4, ipv6 = entry.split("|")
-        if not network or network in result:
-            raise ValueError
-        result[network] = set()
-        for version, ip in ((4, ipv4), (6, ipv6)):
-            # Docker versions backed by Go netip.Addr print this exact sentinel
-            # for a missing IPv4/IPv6 address instead of an empty string.
-            if ip in ("", "invalid IP"):
-                continue
-            parsed = ip_address(ip)
-            if parsed.version != version:
-                raise ValueError
-            result[network].add(parsed)
-    return result
-
-try:
-    worker, redis = map(addresses, sys.argv[1:])
-    if not any({ip.version for ip in worker[net]} & {ip.version for ip in redis[net]}
-               for net in worker.keys() & redis.keys()):
-        raise ValueError
-    print(" ".join(sorted(str(ip) for ips in worker.values() for ip in ips)))
-except ValueError:
-    sys.exit(1)
-PYADDR
-    ); then
+    if ! worker_addresses=$(python3 "$(dirname "${BASH_SOURCE[0]}")/release-queue-addresses.py" \
+      networks "$worker_networks" "$redis_networks"); then
       log "no verified shared worker/Redis network with usable addresses; refusing rollout"
       exit 1
     fi
@@ -266,16 +294,7 @@ trap 'exit 129' HUP
 # Redis WRITE mode defers both producers' writes and BLMOVE while allowing
 # EVAL_RO verification. Recheck after the fence in case a producer/claim raced
 # the first probe. A lease is preferable to leaving a stopped Java on SSH loss.
-fence_start=$SECONDS
-if [[ $(redis CLIENT PAUSE 20000 WRITE) != OK ]]; then
-  log "could not acquire the temporary Redis write fence; refusing rollout"
-  exit 1
-fi
-fence=1
-if [[ $(snapshot) != idle ]]; then
-  log "work appeared before the release fence; existing services left running"
-  exit 1
-fi
+queue_guard_acquire_fence || exit 1
 
 # Budget stop and post-stop verification inside the 20-second fence. Do not
 # stop if acquisition/verification already consumed most of its safety margin.
@@ -283,65 +302,10 @@ if (( SECONDS - fence_start > 6 )); then
   log "not enough Redis fence time to stop the worker safely"
   exit 1
 fi
-if [[ $worker_state == created ]]; then
-  status=$(timeout 3s docker inspect --format '{{.State.Status}} {{.State.StartedAt}}' "$worker")
-  [[ $status == 'created 0001-01-01T00:00:00Z' ]] || { log "worker may have started"; exit 1; }
-else
-  stop_attempted=1
-  if ! timeout 10s docker stop --time 6 "$worker" >/dev/null; then
-    log "could not confirm worker stopped"
-    exit 1
-  fi
-fi
-if [[ -n "$worker_addresses" ]]; then
-  if ! clients=$(redis CLIENT LIST TYPE NORMAL); then
-    log "could not verify that the previous worker disconnected from Redis"
-    exit 1
-  fi
-  # Treat unknown client metadata as an error, never as proof of disconnect.
-  if python3 -c '
-import sys
-from ipaddress import ip_address
+queue_guard_stop_worker || exit 1
+queue_guard_verify_worker_disconnected "$(dirname "${BASH_SOURCE[0]}")/release-queue-addresses.py" || exit 1
 
-def normalized(host):
-    address = ip_address(host)
-    return getattr(address, "ipv4_mapped", None) or address
-
-try:
-    previous = {normalized(host) for host in sys.argv[1].split()}
-    for line in sys.stdin:
-        if not line.strip():
-            continue
-        endpoint = next(field[5:] for field in line.split() if field.startswith("addr="))
-        host, port = endpoint.rsplit(":", 1)
-        if not port.isdecimal():
-            raise ValueError
-        # The worker connects via TCP. Redis CLI can also be connected over its
-        # own Unix socket (address /path:0 in CLIENT LIST).
-        if host.startswith("/") and port == "0":
-            continue
-        if normalized(host.strip("[]")) in previous:
-            sys.exit(3)
-except (ValueError, StopIteration):
-    sys.exit(2)
-' "$worker_addresses" <<<"$clients"; then
-    :
-  else
-    client_check=$?
-    if (( client_check == 3 )); then
-      log "a previous worker connection is still present; refusing replacement"
-    else
-      log "could not interpret the Redis client list; refusing replacement"
-    fi
-    exit 1
-  fi
-fi
-
-if [[ $(snapshot) != idle ]] || (( SECONDS - fence_start >= 19 )); then
-  log "could not verify queue ownership after worker stop; refusing rollout"
-  exit 1
-fi
-safe_to_restart=1
+queue_guard_verify_post_stop || exit 1
 if [[ $(redis CLIENT UNPAUSE) != OK ]]; then
   log "could not release the Redis write fence immediately; refusing rollout"
   exit 1

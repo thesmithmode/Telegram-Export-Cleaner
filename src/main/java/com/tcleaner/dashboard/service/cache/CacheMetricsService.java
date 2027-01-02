@@ -64,57 +64,49 @@ public class CacheMetricsService {
     }
 
     private CacheMetricsDto buildDto(RawSnapshot s) {
+        if (s.top_chats == null || s.top_chats.isEmpty()) {
+            return assemble(s, Map.of(), List.of());
+        }
+        // batch DB lookup: one query for all chatIds
+        List<String> chatIdStrs = s.top_chats.stream()
+                .map(rc -> String.valueOf(rc.chat_id))
+                .distinct()
+                .collect(Collectors.toList());
+        Map<String, Chat> dbChatMap = chatRepository.findAllByCanonicalChatIdIn(chatIdStrs)
+                .stream()
+                .collect(Collectors.toMap(
+                        c -> c.getCanonicalChatId() + ":" + c.getTopicId(),
+                        c -> c,
+                        (a, b) -> a));
+
+        // batch Redis mget: canonical:<id> and canonical:<id>:type for each chat
+        List<String> redisKeys = s.top_chats.stream()
+                .flatMap(rc -> Stream.of("canonical:" + rc.chat_id, "canonical:" + rc.chat_id + ":type"))
+                .collect(Collectors.toList());
+        List<String> redisVals;
+        try {
+            redisVals = redis.opsForValue().multiGet(redisKeys);
+        } catch (Exception e) {
+            log.debug("Redis multiGet failed: {}", e.getMessage());
+            redisVals = null;
+        }
+        return assemble(s, dbChatMap, redisVals);
+    }
+
+    static CacheMetricsDto assemble(RawSnapshot s, Map<String, Chat> dbChatMap, List<String> redisVals) {
         List<CacheMetricsDto.ChatCacheEntry> enrichedTop = new ArrayList<>();
         Map<String, CacheMetricsDto.ChatTypeSegment> segmentation = new HashMap<>();
 
         if (s.top_chats != null && !s.top_chats.isEmpty()) {
-            // batch DB lookup: one query for all chatIds
-            List<String> chatIdStrs = s.top_chats.stream()
-                    .map(rc -> String.valueOf(rc.chat_id))
-                    .distinct()
-                    .collect(Collectors.toList());
-            Map<String, Chat> dbChatMap = chatRepository.findAllByCanonicalChatIdIn(chatIdStrs)
-                    .stream()
-                    .collect(Collectors.toMap(
-                            c -> c.getCanonicalChatId() + ":" + c.getTopicId(),
-                            c -> c,
-                            (a, b) -> a));
-
-            // batch Redis mget: canonical:<id> and canonical:<id>:type for each chat
-            List<String> redisKeys = s.top_chats.stream()
-                    .flatMap(rc -> Stream.of("canonical:" + rc.chat_id, "canonical:" + rc.chat_id + ":type"))
-                    .collect(Collectors.toList());
-            List<String> redisVals;
-            try {
-                redisVals = redis.opsForValue().multiGet(redisKeys);
-            } catch (Exception e) {
-                log.debug("Redis multiGet failed: {}", e.getMessage());
-                redisVals = null;
-            }
-            // Lettuce/Jedis возвращают list с size == request (null для missing key); но
-            // при partial response / mock-defaults размер может расходиться — degrade
-            // в "redis недоступен" вместо IOOBE.
-            boolean redisOk = redisVals != null && redisVals.size() == redisKeys.size();
+            // Each chat needs a complete pair of username and type.
+            boolean redisOk = redisVals != null && redisVals.size() == 2 * s.top_chats.size();
 
             for (int i = 0; i < s.top_chats.size(); i++) {
                 RawChat rc = s.top_chats.get(i);
                 Integer tid = (rc.topic_id == 0) ? null : rc.topic_id;
                 Chat dbChat = dbChatMap.get(rc.chat_id + ":" + tid);
 
-                String username = redisOk ? redisVals.get(i * 2) : null;
-                // Blank-check покрывает все Unicode whitespace + zero-width spoofing:
-                // String.isBlank() ловит только ASCII; isSpaceChar ловит NBSP/em-space (Zs);
-                // ZWSP/ZWJ/ZWNJ/BOM (категория Cf) ни тем ни другим не ловятся — telegram
-                // username может содержать только zero-width chars → "невидимый" в UI.
-                if (username != null && username.codePoints().allMatch(cp ->
-                        Character.isWhitespace(cp)
-                                || Character.isSpaceChar(cp)
-                                || isZeroWidth(cp))) {
-                    username = null;
-                }
-                if (username != null && (username.startsWith("-") || username.chars().allMatch(Character::isDigit))) {
-                    username = null;
-                }
+                String username = redisOk ? canonicalUsername(redisVals.get(i * 2)) : null;
                 String redisType = redisOk ? redisVals.get(i * 2 + 1) : null;
                 String dbType = dbChat != null ? dbChat.getChatType() : null;
                 String finalType = (redisType != null && !redisType.isBlank()) ? redisType : dbType;
@@ -160,6 +152,16 @@ public class CacheMetricsService {
                 enrichedTop,
                 heatmap,
                 segmentation);
+    }
+
+    private static String canonicalUsername(String value) {
+        if (value == null || value.startsWith("-") || value.chars().allMatch(Character::isDigit)) {
+            return null;
+        }
+        // Reject names composed entirely of whitespace or invisible format characters.
+        boolean invisible = value.codePoints().allMatch(cp ->
+                Character.isWhitespace(cp) || Character.isSpaceChar(cp) || isZeroWidth(cp));
+        return invisible ? null : value;
     }
 
     // ZWSP/ZWNJ/ZWJ + BOM/word-joiner: Cf-категория, не whitespace по Java API.

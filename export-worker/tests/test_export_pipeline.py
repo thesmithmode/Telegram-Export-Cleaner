@@ -14,6 +14,8 @@ from main import ExportWorker
 from models import ExportRequest, SendResponsePayload
 from queue_consumer import QueueConsumer
 from scheduled_delivery import DeliveryCheckUnavailable
+from tests.redis_fixture import redis_client
+from worker_loop import _ReadyLoop
 
 
 def request(index, *, subscription=False, chat_id=None):
@@ -146,32 +148,38 @@ async def test_shutdown_deadline_during_initialization_closes_partial_clients():
     worker.queue_consumer.get_job.assert_not_awaited()
 
 
-async def test_claiming_the_next_job_does_not_reset_consecutive_worker_failures(monkeypatch):
-    worker = worker_for()
-    monkeypatch.setattr(main.settings, "MAIN_LOOP_MAX_CONSECUTIVE_ERRORS", 2)
-    worker.queue_consumer.get_job.side_effect = [
-        request(1), request(2), request(3), request(4), asyncio.CancelledError(),
-    ]
-    worker._execute_job = AsyncMock(side_effect=[
-        RuntimeError("first"), None, RuntimeError("second"), RuntimeError("third"),
-    ])
-    original_sleep = asyncio.sleep
-    dispatch = asyncio.current_task()
-    delays = []
+def queue_loop(redis_client, tmp_path):
+    worker = ExportWorker()
+    worker.running = True
+    worker.control_redis = redis_client
+    worker.queue_consumer = QueueConsumer()
+    worker.queue_consumer.redis_client = redis_client
+    worker._delivery_journal = DeliveryJournal(tmp_path / "finalizations.db")
+    return _ReadyLoop(worker)
 
-    async def skip_backoff(seconds):
-        if asyncio.current_task() is dispatch:
-            delays.append(seconds)
-        else:
-            await original_sleep(seconds)
 
-    monkeypatch.setattr(asyncio, "sleep", skip_backoff)
-    with pytest.raises(SystemExit) as stopped:
-        await worker.run()
-    assert stopped.value.code == 1
-    assert delays == [2, 2]
-    assert worker.queue_consumer.get_job.await_count == 4
-    worker.cleanup.assert_awaited_once()
+async def test_claiming_the_next_job_does_not_reset_consecutive_worker_failures(redis_client, tmp_path):
+    loop = queue_loop(redis_client, tmp_path)
+    consumer = loop.worker.queue_consumer
+    first, second = request(1), request(2)
+    for job in (first, second):
+        await redis_client.set(f"cancel_export:{job.task_id}", "1")
+        await redis_client.rpush(consumer.queue_name, job.model_dump_json())
+
+    loop.consecutive_errors = 1
+    async with asyncio.timeout(10):
+        await loop._iteration()
+        assert list(loop.active.values()) == [first]
+        assert loop.consecutive_errors == 1
+        await asyncio.gather(*loop.active, loop.queue_update)
+        assert await redis_client.exists(f"job:cancelled_event:{first.task_id}")
+
+        await loop._iteration()
+        assert list(loop.active.values()) == [second]
+        assert loop.consecutive_errors == 0
+        await asyncio.gather(*loop.active, loop.queue_update)
+        assert await redis_client.exists(f"job:cancelled_event:{second.task_id}")
+        assert not await redis_client.llen(consumer.staging_name)
 
 
 async def test_two_cache_readers_overlap_but_never_start_a_third(monkeypatch):
@@ -239,35 +247,41 @@ async def test_account_reader_stays_exclusive_until_cache_is_ready():
         await stop(worker, runner)
 
 
-async def test_recovery_does_not_consume_staging_of_another_live_export():
-    worker = worker_for(request(1), request(2), request(3))
-    recovery_requested, finish_first, third = (asyncio.Event() for _ in range(3))
-    trace = []
+async def test_recovery_does_not_consume_staging_of_another_live_export(redis_client, tmp_path):
+    loop = queue_loop(redis_client, tmp_path)
+    consumer = loop.worker.queue_consumer
+    first, second = request(1), request(2)
+    await redis_client.rpush(consumer.queue_name, first.model_dump_json(), second.model_dump_json())
+    assert await consumer.get_job() == first
+    consumer.recovery_pending = True
+    finish = asyncio.Event()
 
-    async def execute(job):
-        trace.append(job.task_id)
-        if job.user_id == 1:
-            await worker._release_reader(job.task_id)
-            await finish_first.wait()
-            trace.append("drained")
-        elif job.user_id == 2:
-            worker.queue_consumer.recovery_pending = True
-            recovery_requested.set()
-        else:
-            worker.queue_consumer.recovery_pending = False
-            third.set()
+    async def finalize():
+        await finish.wait()
+        assert await consumer.mark_job_completed(first.task_id)
 
-    worker._execute_job = execute
-    runner = asyncio.create_task(worker.run())
+    task = asyncio.create_task(finalize())
+    loop.active[task] = first
+    iteration = asyncio.create_task(loop._iteration())
     try:
-        await asyncio.wait_for(recovery_requested.wait(), 5)
-        assert worker.queue_consumer.get_job.await_count == 2
-        finish_first.set()
-        await asyncio.wait_for(third.wait(), 5)
+        done, _ = await asyncio.wait({iteration}, timeout=0.1)
+        assert not done
+        assert consumer.recovery_pending
+        assert await redis_client.lrange(consumer.staging_name, 0, -1) == [first.model_dump_json()]
+        assert await redis_client.lrange(consumer.queue_name, 0, -1) == [second.model_dump_json()]
     finally:
-        finish_first.set()
-        await stop(worker, runner)
-    assert trace == ["job_1", "job_2", "drained", "job_3"]
+        finish.set()
+        await asyncio.wait_for(asyncio.gather(task, iteration), 5)
+
+    await redis_client.set(f"cancel_export:{second.task_id}", "1")
+    async with asyncio.timeout(10):
+        await loop._iteration()
+        assert not consumer.recovery_pending
+        assert list(loop.active.values()) == [second]
+        await asyncio.gather(*loop.active, loop.queue_update)
+        assert await redis_client.exists(f"job:cancelled_event:{second.task_id}")
+        assert not await redis_client.llen(consumer.staging_name)
+        assert not await redis_client.llen(consumer.queue_name)
 
 
 async def test_normalized_aliases_share_cache_lock_and_stop_joins_waiters(monkeypatch):

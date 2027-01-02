@@ -46,6 +46,16 @@ _YIELD_EVERY_ROWS = 128
 _CONVERT_SENTINEL = b"\n##OK##"
 _NEWLINE_RE = re.compile(r"\r\n|\r|\n")
 
+
+def _permanent_convert_failure(status: int) -> bool:
+    return 400 <= status < 500 and status not in (408, 429)
+
+
+def _split_convert_chunk(tail: bytes, chunk: bytes) -> tuple[bytes, bytes]:
+    buffered = tail + chunk
+    split_at = max(0, len(buffered) - len(_CONVERT_SENTINEL))
+    return buffered[:split_at], buffered[split_at:]
+
 _BOT_TOKEN_RE = re.compile(r'/bot[^/]+/')
 _HTTP_LOG_RECORD_FACTORY_INSTALLED = False
 _ORIGINAL_LOG_RECORD_FACTORY = logging.getLogRecordFactory()
@@ -53,6 +63,18 @@ _ORIGINAL_LOG_RECORD_FACTORY = logging.getLogRecordFactory()
 def is_interactive_export_task(task_id: str) -> bool:
     """Whether the bot can attach a period-selection button to this task."""
     return re.fullmatch(r"export_[0-9a-f]{16}", str(task_id)) is not None
+
+
+async def record_failure_notice(redis, task_id, chat_id, message_id) -> bool:
+    """Reconcile only confirmed interactive notices with the progress card."""
+    if message_id is None:
+        return False
+    if is_interactive_export_task(task_id) and redis is not None:
+        try:
+            await redis.set(f"failure_notice:{task_id}", str(chat_id), ex=86400)
+        except (RedisError, OSError, TimeoutError):
+            logger.debug("Could not reconcile export failure notice")
+    return True
 
 
 def _safe_err(e: Exception) -> str:
@@ -955,7 +977,7 @@ class JavaBotClient:
                     ) as response:
                         if response.status_code == 200:
                             output_path = await self._stream_convert_response_to_file(
-                                response,
+                                response.aiter_bytes(),
                                 task_id=task_id,
                             )
                             if output_path is not None:
@@ -963,7 +985,7 @@ class JavaBotClient:
                                 return output_path
                         else:
                             logger.error("Java export API returned status %d", response.status_code)
-                            if 400 <= response.status_code < 500 and response.status_code not in (408, 429):
+                            if _permanent_convert_failure(response.status_code):
                                 return None
 
             except (FileNotFoundError, PermissionError) as fs_err:
@@ -988,7 +1010,7 @@ class JavaBotClient:
 
     async def _stream_convert_response_to_file(
         self,
-        response: httpx.Response,
+        chunks: AsyncIterator[bytes],
         task_id: Optional[str] = None,
     ) -> Optional[str]:
         fd, output_path = self._mkstemp(suffix=".txt", prefix="tg_cleaned_")
@@ -1005,15 +1027,14 @@ class JavaBotClient:
                 return None
 
             with os.fdopen(fd, "wb") as out:
-                async for chunk in response.aiter_bytes():
+                async for chunk in chunks:
                     if not chunk:
                         continue
                     total_size += len(chunk)
 
-                    buffered = tail + chunk
-                    if len(buffered) > len(_CONVERT_SENTINEL):
-                        write_len = len(buffered) - len(_CONVERT_SENTINEL)
-                        bytes_since_disk_check += write_len
+                    data, tail = _split_convert_chunk(tail, chunk)
+                    if data:
+                        bytes_since_disk_check += len(data)
                         if bytes_since_disk_check >= _DISK_FREE_CHECK_INTERVAL_BYTES:
                             if not self._has_free_disk_for_write(
                                 output_path,
@@ -1022,10 +1043,7 @@ class JavaBotClient:
                                 logger.error("Export temp disk reserve exhausted for task %s", task_id)
                                 return None
                             bytes_since_disk_check = 0
-                        out.write(buffered[:write_len])
-                        tail = buffered[write_len:]
-                    else:
-                        tail = buffered
+                        out.write(data)
 
                 if tail != _CONVERT_SENTINEL:
                     logger.error(
@@ -1777,16 +1795,11 @@ class JavaBotClient:
             seconds = int(error)
             clock = f"{seconds // 3600:02d}:{seconds // 60 % 60:02d}:{seconds % 60:02d}"
             text = msg(language, "maintenance", clock)
-        manual = is_interactive_export_task(task_id)
         data = self._notice_data(chat_id, task_id, text, language)
         try:
             response = await self._post_notice(url, data, check_schedule)
-            if self._confirmed_message_id(response) is not None:
-                if manual and self.bot_rate_redis is not None:
-                    try:
-                        await self.bot_rate_redis.set(f"failure_notice:{task_id}", str(chat_id), ex=86400)
-                    except (RedisError, OSError, TimeoutError):
-                        logger.debug("Could not reconcile export failure notice")
+            message_id = self._confirmed_message_id(response)
+            if await record_failure_notice(self.bot_rate_redis, task_id, chat_id, message_id):
                 return True
             logger.warning("Failure notice not delivered (Bot API status %s)", response.status_code)
         except (DeliveryCheckUnavailable, ScheduleCancelled):

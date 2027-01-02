@@ -1,6 +1,5 @@
 package com.tcleaner.dashboard.service.ingestion;
 
-import com.tcleaner.core.TelegramExporter;
 import com.tcleaner.dashboard.domain.BotUser;
 import com.tcleaner.dashboard.domain.Chat;
 import com.tcleaner.dashboard.domain.ChatSubscription;
@@ -19,7 +18,6 @@ import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
-import org.springframework.test.context.bean.override.mockito.MockitoBean;
 import org.springframework.transaction.annotation.Transactional;
 
 import java.time.Instant;
@@ -58,8 +56,6 @@ class ExportEventIngestionServiceTest {
     @Autowired
     private ChatSubscriptionRepository subscriptions;
 
-    @MockitoBean
-    private TelegramExporter mockExporter;
 
     private static final long USER_ID = 42L;
     private static final String TASK = "task-xyz";

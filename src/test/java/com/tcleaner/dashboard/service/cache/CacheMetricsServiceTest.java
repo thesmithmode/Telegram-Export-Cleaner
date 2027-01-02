@@ -12,38 +12,103 @@ import org.junit.jupiter.params.provider.ValueSource;
 import org.springframework.data.redis.core.StringRedisTemplate;
 import org.springframework.data.redis.core.ValueOperations;
 
-import java.util.Arrays;
+import org.junit.jupiter.api.AfterEach;
+import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.boot.test.context.SpringBootTest;
+import org.springframework.data.redis.connection.RedisStandaloneConfiguration;
+import org.springframework.data.redis.connection.lettuce.LettuceConnectionFactory;
+import org.springframework.transaction.annotation.Transactional;
+
+import java.time.Instant;
+import java.util.Map;
+import java.util.UUID;
+import io.lettuce.core.AclSetuserArgs;
+import io.lettuce.core.RedisClient;
+import io.lettuce.core.RedisURI;
+import io.lettuce.core.protocol.CommandType;
 import java.util.List;
 
 import static org.assertj.core.api.Assertions.assertThat;
-import static org.mockito.ArgumentMatchers.anyCollection;
-import static org.mockito.Mockito.mock;
-import static org.mockito.Mockito.when;
 
-/**
- * Юнит-тесты парсинга payload + обогащения ChatRepository. Без Spring context.
- */
+@SpringBootTest
+@Transactional
 @DisplayName("CacheMetricsService")
 class CacheMetricsServiceTest {
-
+    @Autowired private ChatRepository chatRepo;
+    private LettuceConnectionFactory factory;
     private StringRedisTemplate redis;
     private ValueOperations<String, String> ops;
-    private ChatRepository chatRepo;
     private CacheMetricsService service;
+
+    private RedisStandaloneConfiguration configuration() {
+        var config = new RedisStandaloneConfiguration(System.getenv("TEC_TEST_REDIS_HOST"),
+                Integer.parseInt(System.getenv("TEC_TEST_REDIS_PORT")));
+        config.setDatabase(14);
+        return config;
+    }
 
     @BeforeEach
     void setUp() {
-        redis = mock(StringRedisTemplate.class);
-        ops = mock(ValueOperations.class);
-        chatRepo = mock(ChatRepository.class);
-        when(redis.opsForValue()).thenReturn(ops);
+        factory = new LettuceConnectionFactory(configuration());
+        factory.afterPropertiesSet();
+        redis = new StringRedisTemplate(factory);
+        ops = redis.opsForValue();
+        clearKeys();
         service = new CacheMetricsService(redis, chatRepo, new ObjectMapper());
+    }
+
+    @AfterEach
+    void tearDown() {
+        try {
+            if (redis != null) clearKeys();
+        } finally {
+            if (factory != null) factory.destroy();
+        }
+    }
+
+    private void clearKeys() {
+        redis.delete(List.of(CacheMetricsService.SNAPSHOT_KEY, "canonical:-1001", "canonical:-1001:type",
+                "canonical:-1002", "canonical:-1002:type", "canonical:-999", "canonical:-999:type",
+                "canonical:1", "canonical:1:type"));
+    }
+
+    private static Chat.ChatBuilder chat(String id) {
+        return Chat.builder().canonicalChatId(id).chatIdRaw(id).firstSeen(Instant.now()).lastSeen(Instant.now());
+    }
+
+    private CacheMetricsDto readWithoutMultiGet(String snapshot) {
+        String user = "metrics-" + UUID.randomUUID();
+        String password = UUID.randomUUID().toString();
+        var config = configuration();
+        config.setUsername(user);
+        config.setPassword(password);
+        var restricted = new LettuceConnectionFactory(config);
+        var admin = RedisClient.create(RedisURI.create(config.getHostName(), config.getPort()));
+        try (var connection = admin.connect()) {
+            var commands = connection.sync();
+            var permissions = new AclSetuserArgs().on().addPassword(password).allKeys()
+                    .addCommand(CommandType.GET).addCommand(CommandType.SELECT).addCommand(CommandType.PING);
+            assertThat(commands.aclSetuser(user, permissions)).isEqualTo("OK");
+            try {
+                restricted.afterPropertiesSet();
+                var reader = new StringRedisTemplate(restricted);
+                assertThat(reader.opsForValue().get(CacheMetricsService.SNAPSHOT_KEY)).isEqualTo(snapshot);
+                org.assertj.core.api.Assertions.assertThatThrownBy(() ->
+                        reader.opsForValue().multiGet(List.of("canonical:-1001", "canonical:-1001:type")))
+                        .hasStackTraceContaining("NOPERM");
+                return new CacheMetricsService(reader, chatRepo, new ObjectMapper()).get();
+            } finally {
+                commands.aclDeluser(user);
+            }
+        } finally {
+            restricted.destroy();
+            admin.shutdown();
+        }
     }
 
     @Test
     @DisplayName("нет снапшота → available=false")
     void missingSnapshotUnavailable() {
-        when(ops.get(CacheMetricsService.SNAPSHOT_KEY)).thenReturn(null);
 
         CacheMetricsDto dto = service.get();
 
@@ -55,7 +120,7 @@ class CacheMetricsServiceTest {
     @Test
     @DisplayName("битый JSON → available=false, без исключения")
     void corruptJson() {
-        when(ops.get(CacheMetricsService.SNAPSHOT_KEY)).thenReturn("{not-json");
+        ops.set(CacheMetricsService.SNAPSHOT_KEY, "{not-json");
 
         CacheMetricsDto dto = service.get();
         assertThat(dto.available()).isFalse();
@@ -64,8 +129,7 @@ class CacheMetricsServiceTest {
     @Test
     @DisplayName("Redis-ошибка → available=false (fallback)")
     void redisFailure() {
-        when(ops.get(CacheMetricsService.SNAPSHOT_KEY))
-                .thenThrow(new RuntimeException("connection refused"));
+        redis.opsForList().leftPush(CacheMetricsService.SNAPSHOT_KEY, "wrong-type");
 
         CacheMetricsDto dto = service.get();
         assertThat(dto.available()).isFalse();
@@ -95,14 +159,13 @@ class CacheMetricsServiceTest {
                   }
                 }
                 """;
-        when(ops.get(CacheMetricsService.SNAPSHOT_KEY)).thenReturn(json);
-        when(chatRepo.findAllByCanonicalChatIdIn(anyCollection())).thenReturn(List.of(
-                Chat.builder().canonicalChatId("-1001").topicId(null)
+        ops.set(CacheMetricsService.SNAPSHOT_KEY, json);
+        chatRepo.saveAllAndFlush(List.of(
+                chat("-1001")
                         .chatTitle("Group A").chatType("supergroup").build(),
-                Chat.builder().canonicalChatId("-1002").topicId(null)
+                chat("-1002")
                         .chatTitle("Channel B").chatType("channel").build()));
         // 2 chats × 2 keys (canonical + canonical:type) = 4 nulls (Redis unset)
-        when(ops.multiGet(anyCollection())).thenReturn(Arrays.asList(null, null, null, null));
 
         CacheMetricsDto dto = service.get();
 
@@ -133,9 +196,7 @@ class CacheMetricsServiceTest {
                   "heatmap": {}
                 }
                 """;
-        when(ops.get(CacheMetricsService.SNAPSHOT_KEY)).thenReturn(json);
-        when(chatRepo.findAllByCanonicalChatIdIn(anyCollection())).thenReturn(List.of());
-        when(ops.multiGet(anyCollection())).thenReturn(Arrays.asList(null, null));
+        ops.set(CacheMetricsService.SNAPSHOT_KEY, json);
 
         CacheMetricsDto dto = service.get();
 
@@ -158,11 +219,12 @@ class CacheMetricsServiceTest {
                   "heatmap": {}
                 }
                 """;
-        when(ops.get(CacheMetricsService.SNAPSHOT_KEY)).thenReturn(json);
+        ops.set(CacheMetricsService.SNAPSHOT_KEY, json);
         // batch multiGet: [canonical:-1001, canonical:-1001:type] → ["groupa", "channel"]
-        when(ops.multiGet(anyCollection())).thenReturn(Arrays.asList("groupa", "channel"));
-        when(chatRepo.findAllByCanonicalChatIdIn(anyCollection())).thenReturn(List.of(
-                Chat.builder().canonicalChatId("-1001").topicId(null)
+        ops.set("canonical:-1001", "groupa");
+        ops.set("canonical:-1001:type", "channel");
+        chatRepo.saveAllAndFlush(List.of(
+                chat("-1001")
                         .chatTitle("Group A").chatType("supergroup").build()));
 
         CacheMetricsDto dto = service.get();
@@ -187,10 +249,9 @@ class CacheMetricsServiceTest {
                   "heatmap": {}
                 }
                 """;
-        when(ops.get(CacheMetricsService.SNAPSHOT_KEY)).thenReturn(json);
+        ops.set(CacheMetricsService.SNAPSHOT_KEY, json);
         // canonical:-1001 = "-1001" → numeric-id, должно фильтроваться → username=null
-        when(ops.multiGet(anyCollection())).thenReturn(Arrays.asList("-1001", null));
-        when(chatRepo.findAllByCanonicalChatIdIn(anyCollection())).thenReturn(List.of());
+        ops.set("canonical:-1001", "-1001");
 
         CacheMetricsDto dto = service.get();
         assertThat(dto.topChats().get(0).username()).isNull();
@@ -224,9 +285,8 @@ class CacheMetricsServiceTest {
                   "heatmap": {}
                 }
                 """;
-        when(ops.get(CacheMetricsService.SNAPSHOT_KEY)).thenReturn(json);
-        when(ops.multiGet(anyCollection())).thenReturn(Arrays.asList(blank, null));
-        when(chatRepo.findAllByCanonicalChatIdIn(anyCollection())).thenReturn(List.of());
+        ops.set(CacheMetricsService.SNAPSHOT_KEY, json);
+        ops.set("canonical:-1001", blank);
 
         CacheMetricsDto dto = service.get();
         assertThat(dto.topChats().get(0).username()).isNull();
@@ -250,9 +310,8 @@ class CacheMetricsServiceTest {
                   "heatmap": {}
                 }
                 """;
-        when(ops.get(CacheMetricsService.SNAPSHOT_KEY)).thenReturn(json);
-        when(ops.multiGet(anyCollection())).thenReturn(Arrays.asList("", null));
-        when(chatRepo.findAllByCanonicalChatIdIn(anyCollection())).thenReturn(List.of());
+        ops.set(CacheMetricsService.SNAPSHOT_KEY, json);
+        ops.set("canonical:-1001", "");
 
         CacheMetricsDto dto = service.get();
         assertThat(dto.topChats().get(0).username()).isNull();
@@ -266,7 +325,7 @@ class CacheMetricsServiceTest {
                  "total_chats":0,"total_messages":0,"generated_at":0,
                  "top_chats":null,
                  "heatmap":{"hot":{"chat_count":1,"size_bytes":50}}}""";
-        when(ops.get(CacheMetricsService.SNAPSHOT_KEY)).thenReturn(json);
+        ops.set(CacheMetricsService.SNAPSHOT_KEY, json);
 
         CacheMetricsDto dto = service.get();
 
@@ -282,7 +341,7 @@ class CacheMetricsServiceTest {
         String json = """
                 {"used_bytes":0,"limit_bytes":0,"pct":0,"total_chats":0,"total_messages":0,
                  "generated_at":0,"top_chats":[],"heatmap":{}}""";
-        when(ops.get(CacheMetricsService.SNAPSHOT_KEY)).thenReturn(json);
+        ops.set(CacheMetricsService.SNAPSHOT_KEY, json);
 
         CacheMetricsDto dto = service.get();
 
@@ -296,7 +355,7 @@ class CacheMetricsServiceTest {
         String json = """
                 {"used_bytes":0,"limit_bytes":0,"pct":0,"total_chats":0,"total_messages":0,
                  "generated_at":0,"top_chats":[],"heatmap":null}""";
-        when(ops.get(CacheMetricsService.SNAPSHOT_KEY)).thenReturn(json);
+        ops.set(CacheMetricsService.SNAPSHOT_KEY, json);
 
         CacheMetricsDto dto = service.get();
 
@@ -313,13 +372,13 @@ class CacheMetricsServiceTest {
                  "top_chats":[{"chat_id":-1001,"topic_id":0,"msg_count":5,
                                "size_bytes":100,"last_accessed":0,"pct":100.0}],
                  "heatmap":{}}""";
-        when(ops.get(CacheMetricsService.SNAPSHOT_KEY)).thenReturn(json);
-        when(ops.multiGet(anyCollection())).thenThrow(new RuntimeException("Redis broke"));
-        when(chatRepo.findAllByCanonicalChatIdIn(anyCollection())).thenReturn(List.of(
-                Chat.builder().canonicalChatId("-1001").topicId(null)
+        ops.set(CacheMetricsService.SNAPSHOT_KEY, json);
+        ops.set("canonical:-1001", "visible_if_mget_allowed");
+        chatRepo.saveAllAndFlush(List.of(
+                chat("-1001")
                         .chatTitle("DB Chat").chatType("group").build()));
 
-        CacheMetricsDto dto = service.get();
+        CacheMetricsDto dto = readWithoutMultiGet(json);
 
         assertThat(dto.topChats().get(0).username()).isNull();
         assertThat(dto.topChats().get(0).chatType()).isEqualTo("group");
@@ -328,20 +387,17 @@ class CacheMetricsServiceTest {
 
     @Test
     @DisplayName("Redis multiGet вернул размер != ожидаемого → redisOk=false (degrade без IOOBE)")
-    void multiGetSizeMismatchSkipsRedis() {
+    void multiGetSizeMismatchSkipsRedis() throws Exception {
         String json = """
                 {"used_bytes":100,"limit_bytes":1000,"pct":10.0,
                  "total_chats":1,"total_messages":5,"generated_at":0,
                  "top_chats":[{"chat_id":-1001,"topic_id":0,"msg_count":5,
                                "size_bytes":100,"last_accessed":0,"pct":100.0}],
                  "heatmap":{}}""";
-        when(ops.get(CacheMetricsService.SNAPSHOT_KEY)).thenReturn(json);
-        // partial response: только 1 элемент вместо 2 ожидаемых
-        when(ops.multiGet(anyCollection())).thenReturn(List.of("partial"));
-        when(chatRepo.findAllByCanonicalChatIdIn(anyCollection())).thenReturn(List.of());
-
-        CacheMetricsDto dto = service.get();
-
+        var snapshot = new ObjectMapper().readValue(json, CacheMetricsService.RawSnapshot.class);
+        CacheMetricsDto dto = CacheMetricsService.assemble(snapshot, Map.of(), List.of("partial"));
+        assertThat(dto.available()).isTrue();
+        assertThat(dto.topChats()).hasSize(1);
         assertThat(dto.topChats().get(0).username()).isNull();
     }
 
@@ -354,9 +410,7 @@ class CacheMetricsServiceTest {
                  "top_chats":[{"chat_id":-1001,"topic_id":42,"msg_count":5,
                                "size_bytes":100,"last_accessed":0,"pct":50.0}],
                  "heatmap":{}}""";
-        when(ops.get(CacheMetricsService.SNAPSHOT_KEY)).thenReturn(json);
-        when(ops.multiGet(anyCollection())).thenReturn(Arrays.asList(null, null));
-        when(chatRepo.findAllByCanonicalChatIdIn(anyCollection())).thenReturn(List.of());
+        ops.set(CacheMetricsService.SNAPSHOT_KEY, json);
 
         CacheMetricsDto dto = service.get();
 
@@ -372,11 +426,11 @@ class CacheMetricsServiceTest {
                  "top_chats":[{"chat_id":-1001,"topic_id":0,"msg_count":5,
                                "size_bytes":100,"last_accessed":0,"pct":100.0}],
                  "heatmap":{}}""";
-        when(ops.get(CacheMetricsService.SNAPSHOT_KEY)).thenReturn(json);
+        ops.set(CacheMetricsService.SNAPSHOT_KEY, json);
         // canonical:-1001 = null, canonical:-1001:type = "  " (blank) → fallback to DB
-        when(ops.multiGet(anyCollection())).thenReturn(Arrays.asList(null, "   "));
-        when(chatRepo.findAllByCanonicalChatIdIn(anyCollection())).thenReturn(List.of(
-                Chat.builder().canonicalChatId("-1001").topicId(null).chatType("dbtype").build()));
+        ops.set("canonical:-1001:type", "   ");
+        chatRepo.saveAllAndFlush(List.of(
+                chat("-1001").chatType("dbtype").build()));
 
         CacheMetricsDto dto = service.get();
 
@@ -392,9 +446,8 @@ class CacheMetricsServiceTest {
                  "top_chats":[{"chat_id":-1001,"topic_id":0,"msg_count":5,
                                "size_bytes":100,"last_accessed":0,"pct":100.0}],
                  "heatmap":{}}""";
-        when(ops.get(CacheMetricsService.SNAPSHOT_KEY)).thenReturn(json);
-        when(ops.multiGet(anyCollection())).thenReturn(Arrays.asList("-something", null));
-        when(chatRepo.findAllByCanonicalChatIdIn(anyCollection())).thenReturn(List.of());
+        ops.set(CacheMetricsService.SNAPSHOT_KEY, json);
+        ops.set("canonical:-1001", "-something");
 
         CacheMetricsDto dto = service.get();
 
@@ -410,9 +463,7 @@ class CacheMetricsServiceTest {
                  "top_chats":[{"chat_id":1,"topic_id":0,"msg_count":0,"size_bytes":0,
                                "last_accessed":0,"pct":0}],
                  "heatmap":{}}""";
-        when(ops.get(CacheMetricsService.SNAPSHOT_KEY)).thenReturn(json);
-        when(ops.multiGet(anyCollection())).thenReturn(Arrays.asList(null, null));
-        when(chatRepo.findAllByCanonicalChatIdIn(anyCollection())).thenReturn(List.of());
+        ops.set(CacheMetricsService.SNAPSHOT_KEY, json);
 
         CacheMetricsDto dto = service.get();
         assertThat(dto.topChats().get(0).topicId()).isNull();

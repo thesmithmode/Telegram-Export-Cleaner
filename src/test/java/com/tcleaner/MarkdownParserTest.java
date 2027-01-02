@@ -23,6 +23,18 @@ class MarkdownParserTest {
         objectMapper = new ObjectMapper();
     }
 
+    @Test
+    void keywordFilterUsesOnlyVisibleTextAndNeverExposesCardOrLinkMetadata() throws Exception {
+        assertThat(MarkdownParser.textForKeywordFilter(null)).isEmpty();
+        assertThat(MarkdownParser.textForKeywordFilter(objectMapper.readTree("42"))).isEmpty();
+        assertThat(MarkdownParser.textForKeywordFilter(objectMapper.getNodeFactory().textNode("hello"))).isEqualTo("hello");
+        var parts = objectMapper.readTree("""
+                ["pay ",null,12,{"type":"bank_card","text":"1234"}," ",
+                 {"type":"text_link","text":"here","href":"https://hidden.example"}]
+                """);
+        assertThat(MarkdownParser.textForKeywordFilter(parts)).isEqualTo("pay [CARD] here");
+    }
+
     @Nested
     @DisplayName("Парсинг простых типов сущностей")
     class ParseSimpleEntities {

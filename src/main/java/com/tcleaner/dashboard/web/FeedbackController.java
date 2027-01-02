@@ -38,8 +38,10 @@ public class FeedbackController {
             throw new ResponseStatusException(UNAUTHORIZED, "No bot user binding");
         }
 
-        FeedbackService.Result r = feedback.submit(principal.getBotUserId(), request.message());
+        return response(feedback.submit(principal.getBotUserId(), request.message()));
+    }
 
+    static ResponseEntity<Void> response(FeedbackService.Result r) {
         return switch (r) {
             case SENT -> ResponseEntity.noContent().build();
             case RATE_LIMITED -> throw new ResponseStatusException(TOO_MANY_REQUESTS, "Feedback rate limit");

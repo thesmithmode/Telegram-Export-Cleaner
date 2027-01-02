@@ -424,6 +424,28 @@ class RecapQuotaTest {
     }
 
     @Test
+    void unapprovedFreeAndLegacyFollowupChargesAreRejectedWithoutSpending() {
+        var free = quota.free(1);
+        assertThat(quota.legacy(new RecapPasses.Pass("grant:gift", 0, 1, 1000))).isFalse();
+        quota.enqueue(1, free, export, "question", model, false, false, 0, 0);
+        var freeJob = quota.pending().getFirst();
+        assertThatThrownBy(() -> quota.reserve(freeJob, 100)).isInstanceOf(RecapPasses.Exhausted.class);
+        assertThat(quota.free(1).remaining()).isEqualTo(10);
+        assertThat(quota.cancel(1, freeJob.id())).isTrue();
+        db.update("""
+                INSERT INTO recap_orders(id,owner,price,quota,max_bytes,created,remaining,charge,expires)
+                VALUES ('old',1,100,3,1000,unixepoch(),3,'receipt',unixepoch()+1000)
+                """);
+        quota.enqueue(1, new RecapPasses.Pass("old", 0, 3, 1000), export, "question", model,
+                true, false, 0, 0, null, true);
+        var legacyJob = quota.pending().getFirst();
+        assertThatThrownBy(() -> quota.reserve(legacyJob, 100)).isInstanceOf(RecapPasses.Exhausted.class)
+                .isNotInstanceOf(RecapQuota.QuoteIncreased.class);
+        assertThat(balance()).isEqualTo(3);
+        assertThat(quota.cancel(1, legacyJob.id())).isTrue();
+    }
+
+    @Test
     void invalidUsageCannotReduceThePrice() {
         assertThatThrownBy(() -> RecapQuota.points(0,0)).isInstanceOf(AiVault.Unavailable.class);
         assertThatThrownBy(() -> RecapQuota.points(1,-1)).isInstanceOf(AiVault.Unavailable.class);

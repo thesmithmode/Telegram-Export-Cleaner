@@ -1,33 +1,26 @@
 package com.tcleaner.dashboard.web;
 
-import com.tcleaner.core.TelegramExporter;
+import org.junit.jupiter.api.extension.RegisterExtension;
+import com.tcleaner.dashboard.DashboardHttp;
+import com.tcleaner.dashboard.DashboardHttpTest;
+import com.tcleaner.dashboard.DashboardDatabase;
 import com.tcleaner.dashboard.DashboardTestUsers;
 import com.tcleaner.dashboard.service.stats.PeriodResolver;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
-import org.springframework.boot.test.context.SpringBootTest;
-import org.springframework.boot.webmvc.test.autoconfigure.AutoConfigureMockMvc;
 import org.springframework.jdbc.core.JdbcTemplate;
-import org.springframework.test.context.bean.override.mockito.MockitoBean;
-import org.springframework.test.web.servlet.MockMvc;
-import org.springframework.transaction.annotation.Transactional;
 
 import java.time.LocalDate;
 import java.util.List;
 import java.util.concurrent.atomic.AtomicReference;
 
-import static org.springframework.security.test.web.servlet.request.SecurityMockMvcRequestPostProcessors.user;
-import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
-import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.*;
 import static org.assertj.core.api.Assertions.assertThat;
 
-@SpringBootTest
-@AutoConfigureMockMvc
-@Transactional
+@DashboardHttpTest
 class OwnerUsersControllerTest {
-    @Autowired MockMvc mvc;
+    @RegisterExtension final DashboardHttp http = new DashboardHttp();
+    @RegisterExtension final DashboardDatabase database = new DashboardDatabase();
     @Autowired JdbcTemplate db;
-    @MockitoBean TelegramExporter exporter;
 
     @Test
     void bindsBothLimitedPeriodBoundsAndNoPeriodBoundsForAll() {
@@ -74,24 +67,25 @@ class OwnerUsersControllerTest {
                 INSERT INTO recap_orders(id,admin_ref,owner,price,quota,max_bytes,created,remaining,charge,expires)
                 VALUES('p1','p1',9911,10,10,100,1,1,'p1',?),('future','future',9912,10,10,100,1,1,'future',?)
                 """,now+1000,now+3000000);
-        var owner = user(DashboardTestUsers.admin());
+        var owner = DashboardTestUsers.admin();
         for (String direction : new String[]{"asc","desc"}) {
-            mvc.perform(get("/dashboard/api/stars/users").param("sort","expiry").param("direction",direction)
-                    .param("q","@TEST").param("size","1").with(owner)).andExpect(status().isOk())
-                    .andExpect(jsonPath("$.totalElements").value(2)).andExpect(jsonPath("$.content[0].owner").value(9911))
-                    .andExpect(jsonPath("$.content[0].lifetimeHistory").value(true))
-                    .andExpect(jsonPath("$.content[0].nextExpiry").value(now+400))
-                    .andExpect(jsonPath("$.content[0].paidUntil").value(now+1000))
-                    .andExpect(jsonPath("$.content[0].giftUntil").value(now+800))
-                    .andExpect(jsonPath("$.content[0].historyUntil").value(now+1600));
+            http.as(owner).get()
+                    .uri("/dashboard/api/stars/users?sort={p0}&direction={p1}&q={p2}&size={p3}", "expiry", direction, "@TEST", "1")
+                    .exchange().expectStatus().isOk()
+                    .expectBody().jsonPath("$.totalElements").isEqualTo(2).jsonPath("$.content[0].owner").isEqualTo(9911)
+                    .jsonPath("$.content[0].lifetimeHistory").isEqualTo(true)
+                    .jsonPath("$.content[0].nextExpiry").isEqualTo(now+400)
+                    .jsonPath("$.content[0].paidUntil").isEqualTo(now+1000)
+                    .jsonPath("$.content[0].giftUntil").isEqualTo(now+800)
+                    .jsonPath("$.content[0].historyUntil").isEqualTo(now+1600);
         }
-        mvc.perform(get("/dashboard/api/stars/users").param("q","9912").with(owner))
-                .andExpect(status().isOk()).andExpect(jsonPath("$.totalElements").value(1))
-                .andExpect(jsonPath("$.content[0].owner").value(9912))
-                .andExpect(jsonPath("$.content[0].nextExpiry").doesNotExist());
-        mvc.perform(get("/dashboard/api/stars/users").param("q","@9912").with(owner))
-                .andExpect(status().isOk()).andExpect(jsonPath("$.totalElements").value(1))
-                .andExpect(jsonPath("$.content[0].owner").value(9911));
+        http.as(owner).get().uri("/dashboard/api/stars/users?q={p0}", "9912").exchange()
+                .expectStatus().isOk().expectBody().jsonPath("$.totalElements").isEqualTo(1)
+                .jsonPath("$.content[0].owner").isEqualTo(9912)
+                .jsonPath("$.content[0].nextExpiry").doesNotExist();
+        http.as(owner).get().uri("/dashboard/api/stars/users?q={p0}", "@9912").exchange()
+                .expectStatus().isOk().expectBody().jsonPath("$.totalElements").isEqualTo(1)
+                .jsonPath("$.content[0].owner").isEqualTo(9911);
     }
 
     @Test
@@ -100,10 +94,10 @@ class OwnerUsersControllerTest {
                 INSERT INTO recap_orders(id,admin_ref,owner,price,quota,max_bytes,created,remaining,charge,expires)
                 VALUES ('no-end','no-end',9913,10,10,100,1,1,'no-end',NULL)
                 """);
-        mvc.perform(get("/dashboard/api/stars/users/9913").with(user(DashboardTestUsers.admin())))
-                .andExpect(status().isOk()).andExpect(jsonPath("$.user.status").value("free"))
-                .andExpect(jsonPath("$.purchases[0].id").value("no-end"))
-                .andExpect(jsonPath("$.purchases[0].expires").doesNotExist());
+        http.as(DashboardTestUsers.admin()).get().uri("/dashboard/api/stars/users/9913").exchange()
+                .expectStatus().isOk().expectBody().jsonPath("$.user.status").isEqualTo("free")
+                .jsonPath("$.purchases[0].id").isEqualTo("no-end")
+                .jsonPath("$.purchases[0].expires").doesNotExist();
     }
 
     @Test
@@ -116,12 +110,13 @@ class OwnerUsersControllerTest {
                        ('x4','u4',8881,10,100,10,4,80,'c4','c4',unixepoch()+100)
                 """);
         db.update("INSERT INTO recap_grants(id,owner,expires,quota,remaining,plan_id) VALUES('g1',8881,unixepoch()+100,10,9,'start')");
-        mvc.perform(get("/dashboard/api/stars/users/8881").with(user(DashboardTestUsers.admin())))
-                .andExpect(status().isOk()).andExpect(jsonPath("$.counts.firstPurchases").value(1))
-                .andExpect(jsonPath("$.counts.repeatPurchases").value(1))
-                .andExpect(jsonPath("$.counts.renewals").value(2)).andExpect(jsonPath("$.counts.gifts").value(1));
-        mvc.perform(get("/dashboard/api/stars/users/8881").with(user(DashboardTestUsers.user("other", 8882))))
-                .andExpect(status().isForbidden());
+        http.as(DashboardTestUsers.admin()).get().uri("/dashboard/api/stars/users/8881").exchange()
+                .expectStatus().isOk().expectBody().jsonPath("$.counts.firstPurchases").isEqualTo(1)
+                .jsonPath("$.counts.repeatPurchases").isEqualTo(1)
+                .jsonPath("$.counts.renewals").isEqualTo(2).jsonPath("$.counts.gifts").isEqualTo(1);
+        http.as(DashboardTestUsers.user("other", 8882)).get().uri("/dashboard/api/stars/users/8881")
+                .exchange()
+                .expectStatus().isForbidden();
     }
     @Test
     void sortsBeforePaginationAcrossAllUsers() throws Exception {
@@ -130,9 +125,9 @@ class OwnerUsersControllerTest {
                 INSERT INTO bot_users(bot_user_id,username,first_seen,last_seen)
                 SELECT 10000+i, printf('user%03d',206-i), '2020-01-01', '2020-01-01' FROM n
                 """);
-        mvc.perform(get("/dashboard/api/stars/users").param("sort", "name").param("size", "1")
-                .with(user(DashboardTestUsers.admin())))
-                .andExpect(status().isOk()).andExpect(jsonPath("$.content[0].owner").value(10205));
+        http.as(DashboardTestUsers.admin()).get()
+                .uri("/dashboard/api/stars/users?sort={p0}&size={p1}", "name", "1").exchange()
+                .expectStatus().isOk().expectBody().jsonPath("$.content[0].owner").isEqualTo(10205);
     }
 
     @Test
@@ -143,10 +138,11 @@ class OwnerUsersControllerTest {
                        (9111,'alpha','Bob','2020-01-01','2020-01-01')
                 """);
         for (String direction : new String[]{"asc", "desc"}) {
-            mvc.perform(get("/dashboard/api/stars/users").param("sort", "username")
-                    .param("direction", direction).param("size", "1").with(user(DashboardTestUsers.admin())))
-                    .andExpect(status().isOk())
-                    .andExpect(jsonPath("$.content[0].owner").value(direction.equals("asc") ? 9111 : 9110));
+            http.as(DashboardTestUsers.admin()).get()
+                    .uri("/dashboard/api/stars/users?sort={p0}&direction={p1}&size={p2}", "username", direction, "1")
+                    .exchange()
+                    .expectStatus().isOk()
+                    .expectBody().jsonPath("$.content[0].owner").isEqualTo(direction.equals("asc") ? 9111 : 9110);
         }
     }
 
@@ -156,11 +152,11 @@ class OwnerUsersControllerTest {
                 INSERT INTO recap_orders(id,admin_ref,owner,price,quota,max_bytes,created,remaining,charge,expires)
                 VALUES ('legacy-date','legacy-date',8883,10,100,10,1,80,'legacy-charge',unixepoch()+100)
                 """);
-        mvc.perform(get("/dashboard/api/stars/users/8883").with(user(DashboardTestUsers.admin())))
-                .andExpect(status().isOk()).andExpect(jsonPath("$.user.firstPurchase").doesNotExist())
-                .andExpect(jsonPath("$.counts.firstPurchases").value(0))
-                .andExpect(jsonPath("$.counts.repeatPurchases").value(0))
-                .andExpect(jsonPath("$.counts.unknownPayments").value(1));
+        http.as(DashboardTestUsers.admin()).get().uri("/dashboard/api/stars/users/8883").exchange()
+                .expectStatus().isOk().expectBody().jsonPath("$.user.firstPurchase").doesNotExist()
+                .jsonPath("$.counts.firstPurchases").isEqualTo(0)
+                .jsonPath("$.counts.repeatPurchases").isEqualTo(0)
+                .jsonPath("$.counts.unknownPayments").isEqualTo(1);
     }
 
     @Test
@@ -170,21 +166,21 @@ class OwnerUsersControllerTest {
                 VALUES ('old','old',8885,10,100,10,1,80,'old-charge',NULL,100),
                        ('new','new',8885,10,100,10,2,80,'new-charge','new-charge',100)
                 """);
-        mvc.perform(get("/dashboard/api/stars/users/8885").with(user(DashboardTestUsers.admin())))
-                .andExpect(status().isOk()).andExpect(jsonPath("$.counts.firstPurchases").value(0))
-                .andExpect(jsonPath("$.counts.repeatPurchases").value(1))
-                .andExpect(jsonPath("$.counts.unknownPayments").value(1));
+        http.as(DashboardTestUsers.admin()).get().uri("/dashboard/api/stars/users/8885").exchange()
+                .expectStatus().isOk().expectBody().jsonPath("$.counts.firstPurchases").isEqualTo(0)
+                .jsonPath("$.counts.repeatPurchases").isEqualTo(1)
+                .jsonPath("$.counts.unknownPayments").isEqualTo(1);
     }
 
     @Test
     void compensationIsNotGiftOrGiftStatus() throws Exception {
         db.update("INSERT INTO recap_grants(id,owner,expires,quota,remaining,plan_id) "
                 + "VALUES('comp-test',8884,unixepoch()+100,10,9,'compensation')");
-        mvc.perform(get("/dashboard/api/stars/users/8884").with(user(DashboardTestUsers.admin())))
-                .andExpect(status().isOk()).andExpect(jsonPath("$.user.status").value("free"))
-                .andExpect(jsonPath("$.counts.gifts").value(0))
-                .andExpect(jsonPath("$.gifts.length()").value(0))
-                .andExpect(jsonPath("$.compensations[0].remaining").value(9));
+        http.as(DashboardTestUsers.admin()).get().uri("/dashboard/api/stars/users/8884").exchange()
+                .expectStatus().isOk().expectBody().jsonPath("$.user.status").isEqualTo("free")
+                .jsonPath("$.counts.gifts").isEqualTo(0)
+                .jsonPath("$.gifts.length()").isEqualTo(0)
+                .jsonPath("$.compensations[0].remaining").isEqualTo(9);
     }
 
     @Test
@@ -202,17 +198,17 @@ class OwnerUsersControllerTest {
                 """);
         for (long id : new long[]{8890,8891,8892}) {
             String expected = id == 8890 ? "paid" : id == 8891 ? "gift" : "free";
-            mvc.perform(get("/dashboard/api/stars/users/" + id).with(user(DashboardTestUsers.admin())))
-                    .andExpect(status().isOk()).andExpect(jsonPath("$.user.status").value(expected))
-                    .andExpect(jsonPath("$.modernRights").value(true)).andExpect(jsonPath("$.historyAccess").value(false));
+            http.as(DashboardTestUsers.admin()).get().uri("/dashboard/api/stars/users/" + id).exchange()
+                    .expectStatus().isOk().expectBody().jsonPath("$.user.status").isEqualTo(expected)
+                    .jsonPath("$.modernRights").isEqualTo(true).jsonPath("$.historyAccess").isEqualTo(false);
         }
     }
 
     @Test
     void readsGodModeFromViewWhenAvailable() throws Exception {
         db.update("INSERT INTO export_premium(owner,actor,god_mode,history_access) VALUES(99999,'test',1,0)");
-        mvc.perform(get("/dashboard/api/stars/users/99999").with(user(DashboardTestUsers.admin())))
-                .andExpect(status().isOk()).andExpect(jsonPath("$.user.status").value("god"));
+        http.as(DashboardTestUsers.admin()).get().uri("/dashboard/api/stars/users/99999").exchange()
+                .expectStatus().isOk().expectBody().jsonPath("$.user.status").isEqualTo("god");
     }
 
     @Test
@@ -248,15 +244,17 @@ class OwnerUsersControllerTest {
                 + " VALUES(9112,'sample','sample','2026-04-14','2026-04-14')");
         db.update("INSERT INTO export_events(task_id,bot_user_id,chat_ref_id,started_at,status)"
                 + " VALUES('example-event',9112,9112,'2026-04-14 19:30:05.001','COMPLETED')");
-        var owner = user(DashboardTestUsers.admin());
-        mvc.perform(get("/dashboard/api/stars/users/9112").with(owner)).andExpect(status().isOk())
-                .andExpect(jsonPath("$.user.lastSeen").value("2026-04-14T23:45:01.123Z"));
-        mvc.perform(get("/dashboard/api/stars/users").param("period", "custom")
-                .param("from", "2026-04-14").param("to", "2026-04-14").with(owner)).andExpect(status().isOk())
-                .andExpect(jsonPath("$.content[0].lastSeen").value("2026-04-14T19:30:05.001Z"));
-        mvc.perform(get("/dashboard/api/stars/users").param("period", "custom")
-                .param("from", "2026-04-13").param("to", "2026-04-13").with(owner)).andExpect(status().isOk())
-                .andExpect(jsonPath("$.content[0].lastSeen").isEmpty());
+        var owner = DashboardTestUsers.admin();
+        http.as(owner).get().uri("/dashboard/api/stars/users/9112").exchange().expectStatus().isOk()
+                .expectBody().jsonPath("$.user.lastSeen").isEqualTo("2026-04-14T23:45:01.123Z");
+        http.as(owner).get()
+                .uri("/dashboard/api/stars/users?period={p0}&from={p1}&to={p2}", "custom", "2026-04-14", "2026-04-14")
+                .exchange().expectStatus().isOk()
+                .expectBody().jsonPath("$.content[0].lastSeen").isEqualTo("2026-04-14T19:30:05.001Z");
+        http.as(owner).get()
+                .uri("/dashboard/api/stars/users?period={p0}&from={p1}&to={p2}", "custom", "2026-04-13", "2026-04-13")
+                .exchange().expectStatus().isOk()
+                .expectBody().jsonPath("$.content[0].lastSeen").isEmpty();
     }
 
     @Test
@@ -268,14 +266,16 @@ class OwnerUsersControllerTest {
         db.update("INSERT INTO export_premium(owner,actor,god_mode,history_access) VALUES(9111,'test',0,1)");
         for (String sort : new String[]{"status","name","owner","start","renewals","exports","messages","bytes","lastSeen"}) {
             boolean historyFirst = java.util.Set.of("status", "name", "owner").contains(sort);
-            mvc.perform(get("/dashboard/api/stars/users").param("sort", sort).param("period","day")
-                    .param("direction","desc").param("size","1").with(user(DashboardTestUsers.admin())))
-                    .andExpect(status().isOk()).andExpect(jsonPath("$.content[0].owner").value(historyFirst ? 9111 : 9110))
-                    .andExpect(jsonPath("$.content[0].status").value(historyFirst ? "history" : "free"))
-                    .andExpect(jsonPath("$.content[0].totalExports").value(0));
+            http.as(DashboardTestUsers.admin()).get()
+                    .uri("/dashboard/api/stars/users?sort={p0}&period={p1}&direction={p2}&size={p3}", sort, "day", "desc", "1")
+                    .exchange()
+                    .expectStatus().isOk().expectBody().jsonPath("$.content[0].owner").isEqualTo(historyFirst ? 9111 : 9110)
+                    .jsonPath("$.content[0].status").isEqualTo(historyFirst ? "history" : "free")
+                    .jsonPath("$.content[0].totalExports").isEqualTo(0);
         }
-        mvc.perform(get("/dashboard/api/stars/users").param("sort","exports").param("direction","desc")
-                .with(user(DashboardTestUsers.admin()))).andExpect(status().isOk())
-                .andExpect(jsonPath("$.content[0].totalExports").value(99));
+        http.as(DashboardTestUsers.admin()).get()
+                .uri("/dashboard/api/stars/users?sort={p0}&direction={p1}", "exports", "desc")
+                .exchange().expectStatus().isOk()
+                .expectBody().jsonPath("$.content[0].totalExports").isEqualTo(99);
     }
 }

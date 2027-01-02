@@ -1,6 +1,5 @@
 package com.tcleaner.dashboard.service.subscription;
 
-import com.tcleaner.core.TelegramExporter;
 import com.tcleaner.dashboard.DashboardTestUsers;
 import com.tcleaner.dashboard.domain.SubscriptionStatus;
 import com.tcleaner.dashboard.repository.ChatSubscriptionRepository;
@@ -10,11 +9,11 @@ import org.junit.jupiter.api.io.TempDir;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.jdbc.core.JdbcTemplate;
-import org.springframework.scheduling.TaskScheduler;
+import org.springframework.scheduling.concurrent.ThreadPoolTaskScheduler;
 import org.springframework.test.annotation.DirtiesContext;
 import org.springframework.test.context.DynamicPropertyRegistry;
 import org.springframework.test.context.DynamicPropertySource;
-import org.springframework.test.context.bean.override.mockito.MockitoBean;
+import org.junit.jupiter.api.BeforeAll;
 import org.springframework.transaction.support.TransactionTemplate;
 
 import java.nio.file.Path;
@@ -42,8 +41,13 @@ class GodModeTransactionTest {
     @Autowired ChatSubscriptionRepository repository;
     @Autowired TransactionTemplate tx;
     // Background cleanup and cron jobs must not take connections reserved for the competing transactions.
-    @MockitoBean TaskScheduler scheduler;
-    @MockitoBean TelegramExporter exporter;
+    @BeforeAll
+    static void pauseBackgroundJobs(@Autowired ThreadPoolTaskScheduler scheduler) throws InterruptedException {
+        var paused = new CountDownLatch(1);
+        scheduler.stop(paused::countDown);
+        assertThat(paused.await(10, TimeUnit.SECONDS)).isTrue();
+        assertThat(scheduler.isRunning()).isFalse();
+    }
 
     private long grant(long owner) {
         db.update("INSERT INTO bot_users(bot_user_id,first_seen,last_seen) VALUES(?,'2026','2026')", owner);

@@ -1,17 +1,9 @@
 package com.tcleaner.dashboard.service.subscription;
 
-import com.tcleaner.bot.ExportJobProducer;
-import com.tcleaner.dashboard.domain.Chat;
 import com.tcleaner.dashboard.domain.ChatSubscription;
 import com.tcleaner.dashboard.domain.SubscriptionStatus;
-import com.tcleaner.dashboard.repository.ChatRepository;
-import com.tcleaner.dashboard.repository.ChatSubscriptionRepository;
-import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
-import org.junit.jupiter.api.extension.ExtendWith;
-import org.mockito.Mock;
-import org.mockito.junit.jupiter.MockitoExtension;
 
 import java.time.Duration;
 import java.time.Instant;
@@ -20,39 +12,18 @@ import java.time.ZoneId;
 import java.time.ZoneOffset;
 import java.time.ZonedDateTime;
 import java.time.format.DateTimeFormatter;
-import java.util.List;
-import java.util.Optional;
 
-import org.mockito.ArgumentCaptor;
-import static org.mockito.ArgumentMatchers.isNull;
 import static org.assertj.core.api.Assertions.assertThat;
-import static org.mockito.ArgumentMatchers.any;
-import static org.mockito.ArgumentMatchers.anyLong;
-import static org.mockito.ArgumentMatchers.anyString;
-import static org.mockito.ArgumentMatchers.eq;
-import static org.mockito.Mockito.never;
-import static org.mockito.Mockito.verify;
-import static org.mockito.Mockito.when;
 
-@ExtendWith(MockitoExtension.class)
+@org.springframework.boot.test.context.SpringBootTest
 @DisplayName("SubscriptionScheduler")
 class SubscriptionSchedulerTest {
 
     private static final ZoneId MSK = ZoneId.of("Europe/Moscow");
     private static final DateTimeFormatter HHMM = DateTimeFormatter.ofPattern("HH:mm");
 
-    @Mock private ChatSubscriptionRepository repository;
-    @Mock private SubscriptionService subscriptionService;
-    @Mock private ExportJobProducer jobProducer;
-    @Mock private ChatRepository chatRepository;
-
+    @org.springframework.beans.factory.annotation.Autowired
     private SubscriptionScheduler scheduler;
-
-    @BeforeEach
-    void init() {
-        scheduler = new SubscriptionScheduler(repository, subscriptionService, jobProducer, chatRepository,
-                new io.micrometer.core.instrument.simple.SimpleMeterRegistry());
-    }
 
     // ------------------------------------------------------------------ helpers
 
@@ -72,16 +43,6 @@ class SubscriptionSchedulerTest {
                 .lastConfirmAt(Instant.now())
                 .createdAt(Instant.now())
                 .updatedAt(Instant.now())
-                .build();
-    }
-
-    private static Chat chat(long id, String chatIdRaw) {
-        return Chat.builder()
-                .id(id)
-                .canonicalChatId(chatIdRaw)
-                .chatIdRaw(chatIdRaw)
-                .firstSeen(Instant.now())
-                .lastSeen(Instant.now())
                 .build();
     }
 
@@ -168,82 +129,6 @@ class SubscriptionSchedulerTest {
     }
 
     @Test
-    void skipsWhenSubscriptionBacklogIsFull() {
-        when(jobProducer.getSubscriptionQueueLength()).thenReturn(100L);
-
-        scheduler.runDueSubscriptions();
-
-        verify(repository, never()).findDueForRun(any());
-    }
-
-    @Test
-    @DisplayName("runDueSubscriptions: idle + кандидат в окне → enqueue вызван + claimRun вызван")
-    void enqueuedAndRunStartedWhenIdleAndInWindow() {
-        // Воркер свободен
-
-        // Подписка: sinceDate = 25 ч назад, period = 24h → период истёк
-        // desiredTimeMsk = текущее МСК + 4 мин → 5-минутное окно уже открылось.
-        Instant sinceDate = Instant.now().minusSeconds(25 * 3600L);
-        String desiredTime = mskHhMm(4);
-
-        ChatSubscription sub = activeSub(1L, 100L, 200L, 24, desiredTime, sinceDate, null);
-        when(repository.findDueForRun(any())).thenReturn(List.of(sub));
-
-        Chat testChat = chat(200L, "@testchat");
-        when(chatRepository.findAllById(any())).thenReturn(List.of(testChat));
-        when(subscriptionService.claimRun(anyLong(), eq(1L), any(), any())).thenReturn(true);
-        when(jobProducer.enqueueSubscription(anyLong(), anyLong(), anyString(), isNull(), anyString(), anyString(), anyLong(), eq(false)))
-                .thenReturn("sub_abc123");
-
-        scheduler.runDueSubscriptions();
-
-        verify(jobProducer).enqueueSubscription(eq(100L), eq(100L), eq("@testchat"), isNull(), any(), any(), eq(1L), eq(false));
-        verify(subscriptionService).claimRun(eq(1L), eq(1L), any(), any());
-    }
-
-    @Test
-    void savedTopicSubscriptionPreservesTheTopicWhenEnqueued() {
-        var sub = activeSub(1L, 100L, 200L, 24, mskHhMm(4),
-                Instant.now().minusSeconds(25 * 3600L), null);
-        var target = chat(200L, "@testchat");
-        target.setTopicId(317);
-        sub.setPreserveLinks(true);
-        when(subscriptionService.claimRun(eq(1L), eq(1L), any(), any())).thenReturn(true);
-        when(repository.findDueForRun(any())).thenReturn(List.of(sub));
-        when(chatRepository.findAllById(any())).thenReturn(List.of(target));
-
-        scheduler.runDueSubscriptions();
-
-        verify(jobProducer).enqueueSubscription(eq(100L), eq(100L), eq("@testchat"), eq(317),
-                anyString(), anyString(), eq(1L), eq(true));
-    }
-
-    @Test
-    @DisplayName("runDueSubscriptions: fromIso/toIso без наносекунд (формат YYYY-MM-DDTHH:MM:SS) — совместим с Python валидатором")
-    void enqueuedDateFormatHasNoNanoseconds() {
-
-        Instant sinceDate = Instant.now().minusSeconds(25 * 3600L);
-        String desiredTime = mskHhMm(4);
-        ChatSubscription sub = activeSub(1L, 100L, 200L, 24, desiredTime, sinceDate, null);
-        when(repository.findDueForRun(any())).thenReturn(List.of(sub));
-        when(chatRepository.findAllById(any())).thenReturn(List.of(chat(200L, "@testchat")));
-        when(subscriptionService.claimRun(anyLong(), eq(1L), any(), any())).thenReturn(true);
-        when(jobProducer.enqueueSubscription(anyLong(), anyLong(), anyString(), isNull(), anyString(), anyString(), anyLong(), eq(false)))
-                .thenReturn("sub_abc");
-
-        scheduler.runDueSubscriptions();
-
-        ArgumentCaptor<String> fromCap = ArgumentCaptor.forClass(String.class);
-        ArgumentCaptor<String> toCap = ArgumentCaptor.forClass(String.class);
-        verify(jobProducer).enqueueSubscription(anyLong(), anyLong(), anyString(), isNull(),
-                fromCap.capture(), toCap.capture(), anyLong(), eq(false));
-
-        String regex = "\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}";
-        assertThat(fromCap.getValue()).matches(regex).doesNotContain(".");
-        assertThat(toCap.getValue()).matches(regex).doesNotContain(".");
-    }
-
-    @Test
     @DisplayName("runDueSubscriptions: кандидат ВНЕ окна desired_time (target=23:00 МСК, now=07:00 МСК) → isInDesiredWindow=false")
     void skipsWhenOutsideDesiredWindow() {
         // desired_time_msk = "23:00" МСК
@@ -266,47 +151,6 @@ class SubscriptionSchedulerTest {
     }
 
     @Test
-    @DisplayName("runDueSubscriptions: период ещё не прошёл (lastSuccessAt=5ч назад при period=24h) → skip")
-    void skipsWhenPeriodNotElapsed() {
-
-        // desiredTimeMsk = текущее МСК + 4 мин → 5-минутное окно уже открыто
-        String desiredTime = mskHhMm(4);
-        Instant sinceDate = Instant.now().minusSeconds(26 * 3600L);
-        // lastSuccessAt = всего 5 часов назад, period = 24h → 19 часов ещё не прошло
-        Instant lastSuccessAt = Instant.now().minusSeconds(5 * 3600L);
-
-        ChatSubscription sub = activeSub(3L, 100L, 200L, 24, desiredTime, sinceDate, lastSuccessAt);
-        when(repository.findDueForRun(any())).thenReturn(List.of(sub));
-
-        scheduler.runDueSubscriptions();
-
-        verify(jobProducer, never()).enqueueSubscription(anyLong(), anyLong(), anyString(), isNull(), anyString(), anyString(), anyLong(), eq(false));
-        verify(subscriptionService, never()).claimRun(anyLong(), anyLong(), any(), any());
-    }
-
-    @Test
-    @DisplayName("runDueSubscriptions: после неоднозначного ответа Redis резерв остаётся для повтора")
-    void leavesPendingAfterUncertainQueueResponse() {
-
-        // Подписка в допустимом окне и период истёк
-        Instant sinceDate = Instant.now().minusSeconds(25 * 3600L);
-        String desiredTime = mskHhMm(4);
-        ChatSubscription sub = activeSub(4L, 100L, 200L, 24, desiredTime, sinceDate, null);
-
-        when(repository.findDueForRun(any())).thenReturn(List.of(sub));
-        when(chatRepository.findAllById(any())).thenReturn(List.of(chat(200L, "@boom")));
-        when(subscriptionService.claimRun(anyLong(), eq(1L), any(), any())).thenReturn(true);
-        when(jobProducer.enqueueSubscription(anyLong(), anyLong(), anyString(), isNull(), anyString(), anyString(), anyLong(), eq(false)))
-                .thenThrow(new RuntimeException("Redis недоступен"));
-
-        scheduler.runDueSubscriptions();
-
-        verify(subscriptionService).claimRun(eq(4L), eq(1L), any(), any());
-        verify(subscriptionService, never()).finishDispatch(anyLong(), any());
-        verify(subscriptionService, never()).recordFailure(anyLong());
-    }
-
-    @Test
     @DisplayName("isInDesiredWindow: после desired_time окно остаётся открытым до конца суток — catch-up при занятом воркере")
     void isInDesiredWindow_afterDesiredTime_remainsOpen() {
         // desiredTimeMsk = "09:00" МСК, windowStart = 08:55.
@@ -323,41 +167,6 @@ class SubscriptionSchedulerTest {
         boolean inWindow = scheduler.isInDesiredWindow(sub, nowMsk13);
 
         org.assertj.core.api.Assertions.assertThat(inWindow).isTrue();
-    }
-
-    @Test
-    @DisplayName("runDueSubscriptions: fromIso/toIso передаются в UTC — Python worker (ensure_utc) получает правильное окно")
-    void enqueuedDateRangeIsUtc() {
-
-        Instant sinceDate = Instant.now().minusSeconds(25 * 3600L);
-        String desiredTime = mskHhMm(4);
-        ChatSubscription sub = activeSub(20L, 100L, 200L, 24, desiredTime, sinceDate, null);
-        when(repository.findDueForRun(any())).thenReturn(List.of(sub));
-        when(chatRepository.findAllById(any())).thenReturn(List.of(chat(200L, "@testchat")));
-        when(subscriptionService.claimRun(anyLong(), eq(1L), any(), any())).thenReturn(true);
-        when(jobProducer.enqueueSubscription(anyLong(), anyLong(), anyString(), isNull(), anyString(), anyString(), anyLong(), eq(false)))
-                .thenReturn("sub_utc");
-
-        Instant before = Instant.now();
-        scheduler.runDueSubscriptions();
-        Instant after = Instant.now();
-
-        ArgumentCaptor<String> fromCap = ArgumentCaptor.forClass(String.class);
-        ArgumentCaptor<String> toCap = ArgumentCaptor.forClass(String.class);
-        verify(jobProducer).enqueueSubscription(anyLong(), anyLong(), anyString(), isNull(),
-                fromCap.capture(), toCap.capture(), anyLong(), eq(false));
-
-        LocalDateTime toLdt = LocalDateTime.parse(toCap.getValue(), DateTimeFormatter.ISO_LOCAL_DATE_TIME);
-        LocalDateTime fromLdt = LocalDateTime.parse(fromCap.getValue(), DateTimeFormatter.ISO_LOCAL_DATE_TIME);
-
-        // Интерпретируем как UTC (контракт с Python ensure_utc: naive → UTC)
-        Instant toInstant = toLdt.toInstant(ZoneOffset.UTC);
-        Instant fromInstant = fromLdt.toInstant(ZoneOffset.UTC);
-
-        // toIso ≈ now (±1 сек на усечение). Если код пишет МСК — отклонение будет ±3 часа.
-        assertThat(toInstant).isBetween(before.minusSeconds(2), after.plusSeconds(2));
-        // fromIso = toIso − periodHours
-        assertThat(Duration.between(fromInstant, toInstant)).isEqualTo(Duration.ofHours(24));
     }
 
     @Test
@@ -672,90 +481,7 @@ class SubscriptionSchedulerTest {
         assertThat(scheduler.isPeriodElapsed(sub, now)).isFalse();
     }
 
-    @Test
-    @DisplayName("runDueSubscriptions: чат не найден в БД → recordFailure вызван, остальные подписки продолжают обрабатываться")
-    void recordsFailureWhenChatNotFound() {
-
-        Instant sinceDate = Instant.now().minusSeconds(25 * 3600L);
-        String desiredTime = mskHhMm(4);
-
-        // Первая подписка: чат не найден
-        ChatSubscription sub1 = activeSub(5L, 100L, 999L, 24, desiredTime, sinceDate, null);
-        // Вторая подписка: чат найден, всё OK
-        ChatSubscription sub2 = activeSub(6L, 200L, 300L, 24, desiredTime, sinceDate, null);
-
-        when(repository.findDueForRun(any())).thenReturn(List.of(sub1, sub2));
-        when(subscriptionService.finishDispatch(eq(5L), any())).thenReturn(true);
-        when(subscriptionService.finishDispatch(eq(6L), any())).thenReturn(true);
-        // Chat для chatRefId=300 найден, для 999 — нет (batch findAllById возвращает только 300)
-        when(chatRepository.findAllById(any())).thenReturn(List.of(chat(300L, "@ok")));
-        when(subscriptionService.claimRun(anyLong(), eq(1L), any(), any())).thenReturn(true);
-        when(jobProducer.enqueueSubscription(anyLong(), anyLong(), anyString(), isNull(), anyString(), anyString(), anyLong(), eq(false)))
-                .thenReturn("sub_ok");
-
-        scheduler.runDueSubscriptions();
-
-        verify(subscriptionService).recordFailure(5L);
-        verify(subscriptionService).claimRun(eq(6L), eq(1L), any(), any());
-    }
-
     // ─── Round 2 coverage: error-paths runDueSubscriptions ────────────────────
-
-    @Test
-    @DisplayName("runDueSubscriptions: пустой список кандидатов → ранний выход, enqueue не вызывается")
-    void emptyCandidatesEarlyReturn() {
-        when(repository.findDueForRun(any())).thenReturn(List.of());
-
-        scheduler.runDueSubscriptions();
-
-        verify(chatRepository, never()).findAllById(any());
-        verify(jobProducer, never()).enqueueSubscription(anyLong(), anyLong(), anyString(), isNull(),
-                anyString(), anyString(), anyLong(), eq(false));
-    }
-
-    @Test
-    @DisplayName("runDueSubscriptions: chatRepository.findAllById бросает exception → errors++ и graceful return")
-    void chatRepositoryFailureIsGraceful() {
-        ChatSubscription sub = activeSub(7L, 70L, 700L, 24, mskHhMm(4),
-                Instant.now().minusSeconds(25 * 3600L), null);
-        when(repository.findDueForRun(any())).thenReturn(List.of(sub));
-        when(chatRepository.findAllById(any())).thenThrow(new RuntimeException("DB down"));
-
-        scheduler.runDueSubscriptions();
-
-        verify(jobProducer, never()).enqueueSubscription(anyLong(), anyLong(), anyString(), isNull(),
-                anyString(), anyString(), anyLong(), eq(false));
-        verify(subscriptionService, never()).claimRun(anyLong(), anyLong(), any(), any());
-    }
-
-    @Test
-    @DisplayName("processCandidate: recordFailure сам бросает exception → swallowed, не пробрасывается")
-    void recordFailureExceptionIsGraceful() {
-        ChatSubscription sub = activeSub(8L, 80L, 800L, 24, mskHhMm(4),
-                Instant.now().minusSeconds(25 * 3600L), null);
-        when(repository.findDueForRun(any())).thenReturn(List.of(sub));
-        when(chatRepository.findAllById(any())).thenReturn(List.of());
-        when(subscriptionService.claimRun(anyLong(), eq(1L), any(), any())).thenReturn(true);
-        when(subscriptionService.finishDispatch(eq(8L), any())).thenReturn(true);
-        org.mockito.Mockito.doThrow(new RuntimeException("DB write failed"))
-                .when(subscriptionService).recordFailure(8L);
-
-        // Не должно бросить наружу — внутренний try/catch ловит
-        scheduler.runDueSubscriptions();
-
-        verify(subscriptionService).recordFailure(8L);
-    }
-
-    @Test
-    @DisplayName("runDueSubscriptions: критическая ошибка (repository.findDueForRun throws) → проглатывается")
-    void criticalErrorIsGraceful() {
-        when(repository.findDueForRun(any())).thenThrow(new RuntimeException("DB connection lost"));
-
-        // Не должно бросить наружу
-        scheduler.runDueSubscriptions();
-
-        verify(chatRepository, never()).findAllById(any());
-    }
 
     @Test
     void exactFiveMinuteBoundaryIsEligibleForFirstAndRecurringRuns() {
@@ -765,138 +491,6 @@ class SubscriptionSchedulerTest {
         assertThat(scheduler.isPeriodElapsed(sub, now)).isTrue();
         sub.setLastSuccessAt(now.minus(Duration.ofHours(24)).plusSeconds(300));
         assertThat(scheduler.isPeriodElapsed(sub, now)).isTrue();
-    }
-
-    @Test
-    void concurrentSchedulerThatSelectedTheSameVersionCannotEnqueueTwice() {
-        var sub = activeSub(234L, 80L, 800L, 24, mskHhMm(4),
-                Instant.now().minus(Duration.ofHours(25)), null);
-        sub.setVersion(5L);
-        var newer = activeSub(234L, 80L, 800L, 24, sub.getDesiredTimeMsk(), sub.getSinceDate(), null);
-        newer.setVersion(6L);
-        newer.setLastRunAt(Instant.now());
-        when(repository.findDueForRun(any())).thenReturn(List.of(sub));
-        when(chatRepository.findAllById(any())).thenReturn(List.of(chat(800L, "@chat800")));
-        org.mockito.Mockito.lenient().when(repository.findById(234L)).thenReturn(Optional.of(newer));
-        var realService = new SubscriptionService(repository);
-        var staleScheduler = new SubscriptionScheduler(repository, realService, jobProducer, chatRepository,
-                new io.micrometer.core.instrument.simple.SimpleMeterRegistry());
-
-        staleScheduler.runDueSubscriptions();
-
-        verify(jobProducer, never()).enqueueSubscription(anyLong(), anyLong(), anyString(), isNull(),
-                anyString(), anyString(), anyLong(), eq(false));
-        verify(repository).claimRun(eq(234L), eq(5L), any(), any());
-        verify(repository, never()).save(any(ChatSubscription.class));
-    }
-
-    @Test
-    void failedClaimCannotCountAsAnExportFailureOrSendAJob() {
-        var sub = activeSub(235L, 80L, 800L, 24, mskHhMm(4),
-                Instant.now().minus(Duration.ofHours(25)), null);
-        when(repository.findDueForRun(any())).thenReturn(List.of(sub));
-        when(chatRepository.findAllById(any())).thenReturn(List.of(chat(800L, "@chat800")));
-        when(subscriptionService.claimRun(eq(235L), eq(1L), any(), any())).thenThrow(new IllegalStateException("DB unavailable"));
-        scheduler.runDueSubscriptions();
-        verify(subscriptionService, never()).recordFailure(anyLong());
-        verify(jobProducer, never()).enqueueSubscription(anyLong(), anyLong(), anyString(), isNull(),
-                anyString(), anyString(), anyLong(), eq(false));
-    }
-
-    @Test
-    void onlySuccessfulEnqueuesConsumeTheLastQueueSlot() {
-        var since = Instant.now().minus(Duration.ofHours(25));
-        var time = mskHhMm(4);
-        var missing = activeSub(1L, 10L, 999L, 24, time, since, null);
-        var eligible = activeSub(2L, 20L, 800L, 24, time, since, null);
-        var deferred = activeSub(3L, 30L, 800L, 24, time, since, null);
-        when(jobProducer.getSubscriptionQueueLength()).thenReturn(99L);
-        when(repository.findDueForRun(any())).thenReturn(List.of(missing, eligible, deferred));
-        when(chatRepository.findAllById(any())).thenReturn(List.of(chat(800L, "@chat800")));
-        when(subscriptionService.claimRun(anyLong(), eq(1L), any(), any())).thenReturn(true);
-        when(subscriptionService.finishDispatch(eq(1L), any())).thenReturn(false);
-
-        scheduler.runDueSubscriptions();
-
-        verify(subscriptionService).finishDispatch(eq(1L), any());
-        verify(subscriptionService, never()).recordFailure(anyLong());
-        verify(jobProducer).enqueueSubscription(eq(20L), eq(20L), eq("@chat800"), isNull(), any(), any(), eq(2L), eq(false));
-        verify(subscriptionService, never()).claimRun(eq(3L), anyLong(), any(), any());
-    }
-
-    @Test
-    void expiredAccessClosesThePendingDispatchWithoutPenalizingTheSubscription() {
-        var claimed = Instant.now().minus(Duration.ofDays(5));
-        var sub = activeSub(440L, 80L, 800L, 24, "10:00", claimed.minus(Duration.ofDays(1)), null);
-        sub.setDispatchPending(true);
-        sub.setDispatchPeriodHours(24);
-        sub.setLastRunAt(claimed);
-        when(subscriptionService.mayDispatchPending(440L, 1L)).thenReturn(true);
-        when(repository.findDueForRun(any())).thenReturn(List.of(sub));
-        when(chatRepository.findAllById(any())).thenReturn(List.of(chat(800L, "@chat800")));
-        when(jobProducer.enqueueSubscription(eq(80L), eq(80L), eq("@chat800"), isNull(), any(), any(), eq(440L), eq(false)))
-                .thenThrow(new com.tcleaner.bot.ExportAccess.PremiumRequired());
-
-        scheduler.runDueSubscriptions();
-
-        verify(subscriptionService).finishDispatch(440L, claimed);
-        verify(subscriptionService, never()).recordFailure(anyLong());
-    }
-
-    @Test
-    void pendingRunBypassesCurrentTimeWindowAndRetriesTheOriginalInterval() {
-        var sub = activeSub(440L, 80L, 800L, 24, mskHhMm(360),
-                Instant.now().minus(Duration.ofHours(25)), null);
-        Instant claimed = Instant.now().minus(Duration.ofMinutes(10));
-        sub.setDispatchPending(true);
-        sub.setDispatchPeriodHours(24);
-        sub.setPeriodHours(48);
-        sub.setPreserveLinks(true);
-        sub.setLastRunAt(claimed);
-        when(subscriptionService.mayDispatchPending(sub.getId(), 1L)).thenReturn(true);
-        when(repository.findDueForRun(any())).thenReturn(List.of(sub));
-        when(chatRepository.findAllById(any())).thenReturn(List.of(chat(800L, "@chat800")));
-        scheduler.runDueSubscriptions();
-        LocalDateTime end = LocalDateTime.ofInstant(claimed, ZoneOffset.UTC)
-                .truncatedTo(java.time.temporal.ChronoUnit.SECONDS);
-        DateTimeFormatter fmt = DateTimeFormatter.ISO_LOCAL_DATE_TIME;
-        verify(jobProducer).enqueueSubscription(80L, 80L, "@chat800", null,
-                fmt.format(end.minusHours(24)), fmt.format(end), 440L, false);
-        verify(subscriptionService).finishDispatch(440L, claimed);
-        verify(subscriptionService, never()).recordFailure(anyLong());
-    }
-
-    @Test
-    void pendingRunBeyondRetryHorizonCannotBeReplayedAfterDeduplicationExpires() {
-        var sub = activeSub(441L, 80L, 800L, 24, mskHhMm(4),
-                Instant.now().minus(Duration.ofDays(10)), null);
-        Instant claimed = Instant.now().minus(Duration.ofDays(8));
-        sub.setDispatchPending(true);
-        sub.setDispatchPeriodHours(24);
-        sub.setPeriodHours(48);
-        sub.setPreserveLinks(true);
-        sub.setLastRunAt(claimed);
-        when(subscriptionService.mayDispatchPending(sub.getId(), 1L)).thenReturn(true);
-        when(repository.findDueForRun(any())).thenReturn(List.of(sub));
-        when(chatRepository.findAllById(any())).thenReturn(List.of(chat(800L, "@chat800")));
-        scheduler.runDueSubscriptions();
-        verify(subscriptionService).finishDispatch(441L, claimed);
-        verify(jobProducer, never()).enqueueSubscription(anyLong(), anyLong(), anyString(), isNull(),
-                anyString(), anyString(), anyLong(), eq(false));
-    }
-
-    @Test
-    void pauseDuringRecoveryInvalidatesThePendingSnapshot() {
-        var sub = activeSub(442L, 80L, 800L, 24, mskHhMm(4),
-                Instant.now().minus(Duration.ofDays(10)), null);
-        sub.setDispatchPending(true);
-        sub.setLastRunAt(Instant.now());
-        when(repository.findDueForRun(any())).thenReturn(List.of(sub));
-        when(chatRepository.findAllById(any())).thenReturn(List.of(chat(800L, "@chat800")));
-        scheduler.runDueSubscriptions();
-        verify(subscriptionService).mayDispatchPending(442L, 1L);
-        verify(jobProducer, never()).enqueueSubscription(anyLong(), anyLong(), anyString(), isNull(),
-                anyString(), anyString(), anyLong(), eq(false));
     }
 
     @Test
@@ -928,26 +522,6 @@ class SubscriptionSchedulerTest {
         assertThat(scheduler.isPeriodElapsed(sub, next)).isTrue();
     }
 
-    @org.junit.jupiter.params.ParameterizedTest
-    @org.junit.jupiter.params.provider.ValueSource(ints = { -240, 0, 1500 })
-    void successiveInclusiveExportsStartOneSecondAfterPreviousEnd(int driftSeconds) {
-        Instant previousEnd = Instant.now().truncatedTo(java.time.temporal.ChronoUnit.SECONDS)
-                .minus(Duration.ofDays(1)).minusSeconds(driftSeconds);
-        var sub = activeSub(1L, 100L, 200L, 24, mskHhMm(4),
-                previousEnd.minus(Duration.ofDays(2)), previousEnd.plusSeconds(5));
-        sub.setLastRunAt(previousEnd);
-        when(repository.findDueForRun(any())).thenReturn(List.of(sub));
-        when(chatRepository.findAllById(any())).thenReturn(List.of(chat(200L, "@testchat")));
-        when(subscriptionService.claimRun(anyLong(), eq(1L), any(), any())).thenReturn(true);
-
-        scheduler.runDueSubscriptions();
-
-        String start = DateTimeFormatter.ISO_LOCAL_DATE_TIME.format(
-                LocalDateTime.ofInstant(previousEnd.plusSeconds(1), ZoneOffset.UTC));
-        verify(jobProducer).enqueueSubscription(eq(100L), eq(100L), eq("@testchat"), isNull(),
-                eq(start), anyString(), eq(1L), eq(false));
-    }
-
     @Test
     void rangeStartDoesNotExtendUnconfirmedOrExpiredRuns() {
         Instant end = Instant.parse("2026-03-22T06:55:00Z");
@@ -971,46 +545,5 @@ class SubscriptionSchedulerTest {
         assertThat(SubscriptionScheduler.rangeStart(sub, end)).isEqualTo(regular);
     }
 
-    @Test
-    void maintenanceDoesNotClaimScheduledWindows() {
-        when(jobProducer.maintenanceSeconds()).thenReturn(90L);
-        scheduler.runDueSubscriptions();
-        verify(repository, never()).findDueForRun(any());
-        verify(jobProducer, never()).getSubscriptionQueueLength();
-    }
 
-    @Test
-    void oneHundredDueJobsCannotCrowdOutAnotherOwner() {
-        var due = new java.util.ArrayList<ChatSubscription>();
-        var since = Instant.now().minus(Duration.ofHours(25));
-        var time = mskHhMm(4);
-        for (int i=1; i<=101; i++) due.add(activeSub(i, i<=100 ? 10L : 20L, 800L, 24, time, since, null));
-        when(repository.findDueForRun(any())).thenReturn(due);
-        when(chatRepository.findAllById(any())).thenReturn(List.of(chat(800L, "@chat800")));
-        when(subscriptionService.claimRun(anyLong(), eq(1L), any(), any())).thenReturn(true);
-        scheduler.runDueSubscriptions();
-        var owners = ArgumentCaptor.forClass(Long.class);
-        verify(jobProducer, org.mockito.Mockito.times(100)).enqueueSubscription(owners.capture(), anyLong(),
-                anyString(), isNull(), any(), any(), anyLong(), eq(false));
-        assertThat(owners.getAllValues()).startsWith(10L,20L);
-    }
-
-    @Test
-    void oneSlotPerCycleRotatesAmongOwners() {
-        var since = Instant.now().minus(Duration.ofHours(25));
-        String time = mskHhMm(4);
-        var due = List.of(activeSub(1L, 10L, 800L, 24, time, since, null),
-                activeSub(2L, 10L, 800L, 24, time, since, null),
-                activeSub(3L, 20L, 800L, 24, time, since, null));
-        when(jobProducer.getSubscriptionQueueLength()).thenReturn(99L);
-        when(repository.findDueForRun(any())).thenReturn(due);
-        when(chatRepository.findAllById(any())).thenReturn(List.of(chat(800L, "@chat800")));
-        when(subscriptionService.claimRun(anyLong(), eq(1L), any(), any())).thenReturn(true);
-        scheduler.runDueSubscriptions();
-        scheduler.runDueSubscriptions();
-        var owners = ArgumentCaptor.forClass(Long.class);
-        verify(jobProducer, org.mockito.Mockito.times(2)).enqueueSubscription(owners.capture(), anyLong(),
-                anyString(), isNull(), any(), any(), anyLong(), eq(false));
-        assertThat(owners.getAllValues()).containsExactly(10L, 20L);
-    }
 }

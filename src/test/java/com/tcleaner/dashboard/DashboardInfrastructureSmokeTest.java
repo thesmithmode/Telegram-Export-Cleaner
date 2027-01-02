@@ -1,12 +1,10 @@
 package com.tcleaner.dashboard;
 
-import com.tcleaner.core.TelegramExporter;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.jdbc.core.JdbcTemplate;
-import org.springframework.test.context.bean.override.mockito.MockitoBean;
 
 import javax.sql.DataSource;
 
@@ -27,8 +25,6 @@ class DashboardInfrastructureSmokeTest {
     @Autowired
     private JdbcTemplate jdbcTemplate;
 
-    @MockitoBean
-    private TelegramExporter mockExporter;
 
     @Test
     @DisplayName("DataSource бин зарегистрирован")

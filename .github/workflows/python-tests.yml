@@ -12,10 +12,24 @@ jobs:
 
   unit:
     name: Python Unit Tests
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
+
+      - name: Set up JDK 21
+        uses: actions/setup-java@v4
+        with:
+          java-version: '21'
+          distribution: 'temurin'
+          cache: 'maven'
+          cache-dependency-path: |
+            pom.xml
+            .mvn/maven.config
+            ops/maven-package.sh
+
+      - name: Build Java service (skip tests)
+        run: bash ops/maven-package.sh -DskipTests -q
 
       - name: Set up Python
         uses: actions/setup-python@v5
@@ -42,10 +56,17 @@ jobs:
           cd export-worker
           pip install -r requirements-dev.txt
 
+      - name: Install Redis for isolated queue tests
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y redis-server
+          redis-server --version | grep -Eq 'v=7[.]'
+
       - name: Lint Python (ruff)
         run: |
           cd export-worker
           ruff check --select F,E9,W605 --exclude tests .
+          ruff check --select F821,F823 tests
 
       - name: Run unit tests
         run: |

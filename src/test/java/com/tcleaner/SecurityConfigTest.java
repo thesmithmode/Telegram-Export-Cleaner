@@ -1,30 +1,33 @@
 package com.tcleaner;
 
-import com.tcleaner.core.TelegramExporter;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Nested;
 import org.junit.jupiter.api.Test;
-import org.springframework.beans.factory.annotation.Autowired;
-import org.springframework.boot.webmvc.test.autoconfigure.AutoConfigureMockMvc;
+import org.springframework.beans.factory.annotation.Value;
 import org.springframework.boot.test.context.SpringBootTest;
-import org.springframework.test.context.bean.override.mockito.MockitoBean;
-import org.springframework.test.web.servlet.MockMvc;
+import java.net.URI;
+import java.net.http.HttpClient;
+import java.net.http.HttpRequest;
+import java.net.http.HttpResponse;
 
-import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
-import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.cookie;
-import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.header;
-import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
+import static org.assertj.core.api.Assertions.assertThat;
 
-@SpringBootTest
-@AutoConfigureMockMvc
+@SpringBootTest(webEnvironment = SpringBootTest.WebEnvironment.RANDOM_PORT,
+        properties = {"server.address=127.0.0.1", "telegram.bot.token="})
 @DisplayName("SecurityConfig")
 class SecurityConfigTest {
 
-    @Autowired
-    private MockMvc mockMvc;
+    @Value("${local.server.port}")
+    private int port;
 
-    @MockitoBean
-    private TelegramExporter mockExporter;
+    private HttpResponse<String> health() throws Exception {
+        var request = HttpRequest.newBuilder(URI.create("http://127.0.0.1:" + port + "/api/health"))
+                .GET().build();
+        try (var client = HttpClient.newHttpClient()) {
+            return client.send(request, HttpResponse.BodyHandlers.ofString());
+        }
+    }
+
 
     @Nested
     @DisplayName("Публичные endpoints")
@@ -33,15 +36,15 @@ class SecurityConfigTest {
         @Test
         @DisplayName("Health endpoint доступен без аутентификации")
         void healthIsPublic() throws Exception {
-            mockMvc.perform(get("/api/health"))
-                    .andExpect(status().isOk());
+            assertThat(health().statusCode()).isEqualTo(200);
         }
 
         @Test
         @DisplayName("/api/health должен вернуть JSON")
         void healthReturnsJson() throws Exception {
-            mockMvc.perform(get("/api/health"))
-                    .andExpect(status().isOk());
+            var response = health();
+            assertThat(response.statusCode()).isEqualTo(200);
+            assertThat(response.headers().firstValue("Content-Type").orElseThrow()).startsWith("application/json");
         }
     }
 
@@ -53,44 +56,38 @@ class SecurityConfigTest {
         @Test
         @DisplayName("должен присутствовать заголовок X-Frame-Options")
         void shouldHaveXFrameOptionsHeader() throws Exception {
-            mockMvc.perform(get("/api/health"))
-                    .andExpect(header().exists("X-Frame-Options"));
+            assertThat(health().headers().firstValue("X-Frame-Options")).isPresent();
         }
 
         @Test
         @DisplayName("X-Frame-Options должен быть DENY")
         void xFrameOptionsShouldBeDeny() throws Exception {
-            mockMvc.perform(get("/api/health"))
-                    .andExpect(header().string("X-Frame-Options", "DENY"));
+            assertThat(health().headers().firstValue("X-Frame-Options")).contains("DENY");
         }
 
         @Test
         @DisplayName("должен присутствовать Content-Security-Policy заголовок")
         void shouldHaveContentSecurityPolicy() throws Exception {
-            mockMvc.perform(get("/api/health"))
-                    .andExpect(header().exists("Content-Security-Policy"));
+            assertThat(health().headers().firstValue("Content-Security-Policy")).isPresent();
         }
 
         @Test
         @DisplayName("CSP должен быть strict (default-src 'none')")
         void cspShouldBeStrict() throws Exception {
-            mockMvc.perform(get("/api/health"))
-                    .andExpect(header().string("Content-Security-Policy",
-                            org.hamcrest.Matchers.containsString("default-src 'none'")));
+            assertThat(health().headers().firstValue("Content-Security-Policy").orElseThrow())
+                    .contains("default-src 'none'");
         }
 
         @Test
         @DisplayName("должен присутствовать X-Content-Type-Options")
         void shouldHaveXContentTypeOptions() throws Exception {
-            mockMvc.perform(get("/api/health"))
-                    .andExpect(header().exists("X-Content-Type-Options"));
+            assertThat(health().headers().firstValue("X-Content-Type-Options")).isPresent();
         }
 
         @Test
         @DisplayName("X-Content-Type-Options должен быть nosniff")
         void xContentTypeShouldBeNosniff() throws Exception {
-            mockMvc.perform(get("/api/health"))
-                    .andExpect(header().string("X-Content-Type-Options", "nosniff"));
+            assertThat(health().headers().firstValue("X-Content-Type-Options")).contains("nosniff");
         }
     }
 
@@ -101,8 +98,8 @@ class SecurityConfigTest {
         @Test
         @DisplayName("API должен быть stateless")
         void apiShouldBeStateless() throws Exception {
-            mockMvc.perform(get("/api/health"))
-                    .andExpect(cookie().doesNotExist("JSESSIONID"));
+            assertThat(health().headers().allValues("Set-Cookie"))
+                    .noneMatch(cookie -> cookie.matches("(?i)^JSESSIONID=.*"));
         }
     }
 }

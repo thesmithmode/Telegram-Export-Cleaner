@@ -117,7 +117,25 @@ prepare_legacy_cache
 prepare_legacy_cache
 [[ $(sudo stat -c %a "$CACHE_VOLUME") == 700 ]]
 [[ $(sudo stat -c %a "$CACHE_VOLUME/messages.db") == 600 ]]
-expect_preflight_failure "CACHE_TRIALS requires at least three measurements"
+CACHE_POLICY=migrate expect_preflight_failure "CACHE_TRIALS requires at least three measurements"
+(
+  unset CACHE_POLICY
+  RELEASE_GUARD=queue_ttl
+  queue_ttl() { [[ $1 == --cache-ttl ]] && echo 3600; }
+  CACHE_BEGIN=$(( $(cache_now) - 120 ))
+  deployment_cache_preflight
+  [[ $CACHE_MODE == preserve && $CACHE_MIGRATION_SECONDS == 180 ]]
+  docker run "${CACHE_FLAGS[@]}" "$CACHE_IMAGE" -B cache_migration.py "$CACHE_SHA" "worker" "$CACHE_MIGRATION_SECONDS" |
+    grep -F '"result": "preserved"'
+)
+worker "$WORKER_IMAGE" 1
+worker "$PREV_WORKER_ID" 2
+docker run "${flags[@]}" "$WORKER_IMAGE" -B -c '
+import sqlite3
+with sqlite3.connect("file:/data/cache/messages.db?mode=ro", uri=True) as db:
+    assert db.execute("PRAGMA auto_vacuum").fetchone() == (0,)
+    assert db.execute("SELECT msg_id FROM messages WHERE chat_id=-1 ORDER BY msg_id").fetchall() == [(1,), (2,), (3,)]
+'
 (
   source ops/cache-trials.sh
   CACHE_IMAGE=$(docker image inspect --format '{{.Id}}' "$WORKER_IMAGE")
@@ -129,7 +147,7 @@ expect_preflight_failure "CACHE_TRIALS requires at least three measurements"
 docker run "${flags[@]}" "$WORKER_IMAGE" -B - "$GITHUB_SHA" < ops/cache-trial.py | tee "$RUNNER_TEMP/cache-rehearsal.jsonl"
 deployment_cache_preflight
 [[ $CACHE_MODE == incremental && $CACHE_IMAGE == "$(docker image inspect --format '{{.Id}}' "$WORKER_IMAGE")" ]]
-worker "$WORKER_IMAGE" 1
+worker "$WORKER_IMAGE" 3
 check_rollback() {
   sudo -n bash -euc '
     source ops/cache-deploy.sh
@@ -138,7 +156,7 @@ check_rollback() {
   ' bash "$CACHE_VOLUME" "$1" "$CACHE_SCHEMA"
   worker "$1" "$2"
 }
-check_rollback "$PREV_WORKER_ID" 2
+check_rollback "$PREV_WORKER_ID" 4
 if [[ $previous_main != "$PREV_WORKER_ID" ]]; then
-  check_rollback "$previous_main" 3
+  check_rollback "$previous_main" 5
 fi

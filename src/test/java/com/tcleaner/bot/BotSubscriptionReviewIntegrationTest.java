@@ -1,6 +1,5 @@
 package com.tcleaner.bot;
 
-import com.tcleaner.core.TelegramExporter;
 import com.tcleaner.dashboard.domain.SubscriptionStatus;
 import com.tcleaner.dashboard.repository.ChatRepository;
 import com.tcleaner.dashboard.service.ingestion.BotUserUpserter;
@@ -9,7 +8,6 @@ import com.tcleaner.dashboard.service.subscription.SubscriptionService;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
-import org.springframework.test.context.bean.override.mockito.MockitoBean;
 import org.springframework.transaction.annotation.Transactional;
 import org.telegram.telegrambots.meta.api.objects.CallbackQuery;
 import org.telegram.telegrambots.meta.api.objects.User;
@@ -33,7 +31,6 @@ class BotSubscriptionReviewIntegrationTest {
     @Autowired private ChatUpserter chats;
     @Autowired private ChatRepository repository;
     @Autowired private BotUserUpserter users;
-    @MockitoBean private TelegramExporter exporter;
 
     private InlineKeyboardMarkup keyboard;
     private String screen;

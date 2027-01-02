@@ -1,55 +1,46 @@
 package com.tcleaner.dashboard.web;
 
-import com.tcleaner.core.TelegramExporter;
+import org.junit.jupiter.api.extension.RegisterExtension;
+import static org.assertj.core.api.Assertions.assertThat;
+import com.tcleaner.dashboard.DashboardHttp;
+import com.tcleaner.dashboard.DashboardHttpTest;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
-import org.springframework.boot.webmvc.test.autoconfigure.AutoConfigureMockMvc;
-import org.springframework.boot.test.context.SpringBootTest;
-import org.springframework.test.context.bean.override.mockito.MockitoBean;
-import org.springframework.test.web.servlet.MockMvc;
 
-import static org.hamcrest.Matchers.containsString;
-import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
-import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.content;
-import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
-import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.view;
 
-@SpringBootTest
-@AutoConfigureMockMvc
+@DashboardHttpTest
 @DisplayName("MiniAppController")
 class MiniAppControllerTest {
 
-    @Autowired
-    private MockMvc mockMvc;
+    @RegisterExtension final DashboardHttp http = new DashboardHttp();
 
-    @MockitoBean
-    private TelegramExporter mockExporter;
 
     @Test
     @DisplayName("GET /dashboard/mini-app — 200, доступно без аутентификации")
     void miniAppPageLoads() throws Exception {
-        mockMvc.perform(get("/dashboard/mini-app"))
-                .andExpect(status().isOk())
-                .andExpect(view().name("mini-app"))
-                .andExpect(content().string(containsString("telegram-web-app.js")));
+        http.anonymous().get().uri("/dashboard/mini-app").exchange()
+                .expectStatus().isOk()
+                .expectBody(String.class).value(html -> assertThat(html).contains("id=\"loginForm\""))
+                .value(html -> assertThat(html).contains("telegram-web-app.js"));
     }
 
     @Test
     @DisplayName("Retired AI Mini App routes return 404 without admin login")
     void retiredAiSettingsRoutesAreNotAvailable() throws Exception {
-        mockMvc.perform(get("/dashboard/mini-app/ai-settings"))
-                .andExpect(status().isNotFound());
-        mockMvc.perform(get("/dashboard/mini-app/api/ai/settings"))
-                .andExpect(status().isNotFound());
+        http.anonymous().get().uri("/dashboard/mini-app/ai-settings").exchange()
+                .expectStatus().isNotFound();
+        http.anonymous().get().uri("/dashboard/mini-app/api/ai/settings").exchange()
+                .expectStatus().isNotFound();
     }
 
     @Test
     @org.springframework.security.test.context.support.WithMockUser
     void retiredAiSettingsCannotBePostedEvenWhenSignedIn() throws Exception {
-        mockMvc.perform(org.springframework.test.web.servlet.request.MockMvcRequestBuilders
-                        .post("/dashboard/mini-app/api/ai/settings").contentType("application/json").content("{}"))
-                .andExpect(status().isNotFound());
+        http.anonymous().post().uri("/dashboard/mini-app/api/ai/settings")
+                .contentType(org.springframework.http.MediaType.APPLICATION_JSON).body("{}")
+                .exchange()
+                .expectStatus().isNotFound();
     }
 
 }

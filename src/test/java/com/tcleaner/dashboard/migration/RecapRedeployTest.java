@@ -88,10 +88,13 @@ class RecapRedeployTest {
     @org.junit.jupiter.params.provider.ValueSource(booleans = {false, true})
     void enablesFreeOnceAndRespectsLaterSwitches(boolean previousBilling, @TempDir Path temp) throws Exception {
         String url = "jdbc:sqlite:" + temp.resolve("dashboard.db");
-        migrate(url);
+        var prior = previousChangelogs(temp);
+        var root = prior.resolve("db.changelog-root.yaml");
+        var history = Files.readString(root).split("  - changeSet:\n      id: independent-recap-sales", 2);
+        assertThat(history).hasSize(2);
+        Files.writeString(root, history[0]);
+        migrate(url, prior);
         var db = new JdbcTemplate(new DriverManagerDataSource(url));
-        // Simulate the last release with a custom free quota.
-        db.update("DELETE FROM DATABASECHANGELOG WHERE ID IN ('independent-recap-sales','enable-free-recaps')");
         db.update("UPDATE recap_plans SET enabled=0,quota=17 WHERE id='free'");
         db.update("UPDATE recap_sales SET paused=0 WHERE id=1");
         migrate(url, Path.of("src/main/resources/db/changelog"), previousBilling);
@@ -330,32 +333,59 @@ class RecapRedeployTest {
     @org.junit.jupiter.api.condition.EnabledOnOs(org.junit.jupiter.api.condition.OS.LINUX)
     void financialSnapshotYieldsToTheHostBackup(@TempDir Path temp) throws Exception {
         var dashboard = Files.createDirectory(temp.resolve("dashboard"));
-        var path = Files.createFile(dashboard.resolve("dashboard.db"));
-        var bin = Files.createDirectory(temp.resolve("bin"));
-        // Pause the real host script inside the SQLite backup step, with both locks held.
-        var sqlite = Files.writeString(bin.resolve("sqlite3"), """
-                #!/bin/bash
-                echo locked
-                while [ ! -e "$TELEGRAM_CLEANER_BASE/release" ]; do sleep 0.05; done
-                exit 1
-                """);
-        assertThat(sqlite.toFile().setExecutable(true)).isTrue();
+        var path = dashboard.resolve("dashboard.db");
+        String url = "jdbc:sqlite:" + path;
+        migrate(url);
+        var db = new JdbcTemplate(new DriverManagerDataSource(url));
+        db.update("UPDATE recap_plans SET quota=17 WHERE id='free'");
         var builder = new ProcessBuilder("bash", "ops/backup-cache.sh");
-        builder.environment().put("PATH", bin + ":" + System.getenv("PATH"));
         builder.environment().put("BACKUP_LOCKFILE", temp.resolve("backup.lock").toString());
         builder.environment().put("TELEGRAM_CLEANER_BASE", temp.toString());
-        Files.writeString(path, "fixture");
-        var full = builder.start();
-        try {
-            var reader = full.inputReader();
-            assertThat(reader.readLine()).contains("skipping messages");
-            assertThat(reader.readLine()).isEqualTo("locked");
-            assertThat(new DashboardSnapshots(path.toString()).snapshot()).isFalse();
-            assertThat(dashboard.resolve("finance")).doesNotExist();
-        } finally {
-            Files.createFile(temp.resolve("release"));
-            assertThat(full.waitFor(5, java.util.concurrent.TimeUnit.SECONDS)).isTrue();
+        builder.redirectErrorStream(true);
+        builder.redirectOutput(temp.resolve("backup.log").toFile());
+        try (var connection = DriverManager.getConnection(url);
+             var statement = connection.createStatement()) {
+            statement.execute("BEGIN EXCLUSIVE");
+            var full = builder.start();
+            try {
+                long deadline = System.nanoTime() + java.util.concurrent.TimeUnit.SECONDS.toNanos(10);
+                boolean sqliteRunning = false;
+                while (full.isAlive() && System.nanoTime() < deadline) {
+                    sqliteRunning = full.descendants().anyMatch(child -> child.info().command()
+                            .map(command -> command.endsWith("/sqlite3")).orElse(false));
+                    if (sqliteRunning) break;
+                    Thread.sleep(25);
+                }
+                assertThat(sqliteRunning).as("host backup reached the real sqlite3 process").isTrue();
+                assertThat(full.isAlive()).isTrue();
+                assertThat(new DashboardSnapshots(path.toString()).snapshot()).isFalse();
+                assertThat(dashboard.resolve("finance")).doesNotExist();
+                statement.execute("COMMIT");
+                assertThat(full.waitFor(30, java.util.concurrent.TimeUnit.SECONDS)).isTrue();
+                assertThat(full.exitValue()).as(Files.readString(temp.resolve("backup.log"))).isZero();
+            } finally {
+                if (full.isAlive()) {
+                    full.descendants().forEach(ProcessHandle::destroyForcibly);
+                    full.destroyForcibly();
+                    full.waitFor();
+                }
+            }
         }
+        Path archive;
+        try (var files = Files.list(temp.resolve("backups"))) {
+            var archives = files.filter(file -> file.getFileName().toString().matches("dashboard-.*[.]db[.]gz"))
+                    .toList();
+            assertThat(archives).hasSize(1);
+            archive = archives.getFirst();
+        }
+        var restored = temp.resolve("restored.db");
+        try (var input = new java.util.zip.GZIPInputStream(Files.newInputStream(archive))) {
+            Files.copy(input, restored);
+        }
+        var restoredDb = new JdbcTemplate(new DriverManagerDataSource("jdbc:sqlite:" + restored));
+        assertThat(restoredDb.queryForObject("PRAGMA integrity_check", String.class)).isEqualTo("ok");
+        assertThat(restoredDb.queryForObject("SELECT quota FROM recap_plans WHERE id='free'", Integer.class))
+                .isEqualTo(17);
     }
 
     @Test

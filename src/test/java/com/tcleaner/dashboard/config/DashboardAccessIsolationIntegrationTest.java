@@ -1,6 +1,9 @@
 package com.tcleaner.dashboard.config;
 
-import com.tcleaner.core.TelegramExporter;
+import org.junit.jupiter.api.extension.RegisterExtension;
+import com.tcleaner.dashboard.DashboardHttp;
+import com.tcleaner.dashboard.DashboardHttpTest;
+import com.tcleaner.dashboard.DashboardDatabase;
 import com.tcleaner.dashboard.DashboardTestUsers;
 import com.tcleaner.dashboard.auth.DashboardUserDetails;
 import com.tcleaner.dashboard.domain.BotUser;
@@ -14,40 +17,27 @@ import com.tcleaner.dashboard.repository.ExportEventRepository;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
-import jakarta.persistence.EntityManager;
 import org.springframework.beans.factory.annotation.Autowired;
-import org.springframework.boot.webmvc.test.autoconfigure.AutoConfigureMockMvc;
-import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.cache.CacheManager;
-import org.springframework.test.context.bean.override.mockito.MockitoBean;
-import org.springframework.test.web.servlet.MockMvc;
-import org.springframework.transaction.annotation.Transactional;
 
 import java.time.Instant;
 
-import static org.springframework.security.test.web.servlet.request.SecurityMockMvcRequestPostProcessors.user;
-import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
-import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.header;
-import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.redirectedUrl;
-import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
 
 /**
  * Матрица доступа администратора и блокировки старых USER-сессий.
  */
-@SpringBootTest
-@AutoConfigureMockMvc
-@Transactional
+@DashboardHttpTest
 @DisplayName("DashboardAccessIsolation")
 class DashboardAccessIsolationIntegrationTest {
 
-    @Autowired private MockMvc mockMvc;
+    @RegisterExtension final DashboardHttp http = new DashboardHttp();
+    @RegisterExtension final DashboardDatabase database = new DashboardDatabase();
     @Autowired private BotUserRepository botUserRepo;
     @Autowired private ChatRepository chatRepo;
     @Autowired private ExportEventRepository eventRepo;
-    @Autowired private EntityManager em;
+    @Autowired private org.springframework.jdbc.core.JdbcTemplate jdbc;
     @Autowired private CacheManager cacheManager;
 
-    @MockitoBean private TelegramExporter mockExporter;
 
     private static final DashboardUserDetails USER_42 = DashboardTestUsers.user("alice", 42L);
     private static final DashboardUserDetails ADMIN = DashboardTestUsers.admin();
@@ -84,7 +74,6 @@ class DashboardAccessIsolationIntegrationTest {
                 .source(ExportSource.BOT)
                 .createdAt(Instant.parse("2026-04-14T12:00:00Z"))
                 .updatedAt(Instant.parse("2026-04-14T12:00:00Z")).build());
-        em.flush();
         cacheManager.getCacheNames().forEach(n -> cacheManager.getCache(n).clear());
     }
 
@@ -93,22 +82,22 @@ class DashboardAccessIsolationIntegrationTest {
     @Test
     @DisplayName("GET /dashboard/login: login shell for anon/USER, overview for ADMIN")
     void loginPage() throws Exception {
-        mockMvc.perform(get("/dashboard/login")).andExpect(status().isOk());
-        mockMvc.perform(get("/dashboard/login").with(user(USER_42)))
-                .andExpect(status().isOk());
-        mockMvc.perform(get("/dashboard/login").with(user(ADMIN)))
-                .andExpect(redirectedUrl("/dashboard/overview"));
+        http.anonymous().get().uri("/dashboard/login").exchange().expectStatus().isOk();
+        http.as(USER_42).get().uri("/dashboard/login").exchange()
+                .expectStatus().isOk();
+        http.as(ADMIN).get().uri("/dashboard/login").exchange()
+                .expectHeader().value("Location", url -> http.assertLocation("/dashboard/overview", url));
     }
 
     @Test
     @DisplayName("GET /dashboard: anon→/login, USER=403, ADMIN→/overview")
     void rootRouting() throws Exception {
-        mockMvc.perform(get("/dashboard"))
-                .andExpect(redirectedUrl("/dashboard/login"));
-        mockMvc.perform(get("/dashboard").with(user(USER_42)))
-                .andExpect(status().isForbidden());
-        mockMvc.perform(get("/dashboard").with(user(ADMIN)))
-                .andExpect(redirectedUrl("/dashboard/overview"));
+        http.anonymous().get().uri("/dashboard").exchange()
+                .expectHeader().value("Location", actual -> http.assertLocation("/dashboard/login", actual));
+        http.as(USER_42).get().uri("/dashboard").exchange()
+                .expectStatus().isForbidden();
+        http.as(ADMIN).get().uri("/dashboard").exchange()
+                .expectHeader().value("Location", url -> http.assertLocation("/dashboard/overview", url));
     }
 
     // ─── Admin-страницы: USER тихо улетает на /me ────────────────────────────
@@ -123,8 +112,8 @@ class DashboardAccessIsolationIntegrationTest {
                 "/dashboard/user/99",
                 "/dashboard/chats",
                 "/dashboard/events"}) {
-            mockMvc.perform(get(url).with(user(USER_42)))
-                    .andExpect(status().isForbidden());
+            http.as(USER_42).get().uri(url).exchange()
+                    .expectStatus().isForbidden();
         }
     }
 
@@ -137,8 +126,8 @@ class DashboardAccessIsolationIntegrationTest {
                 "/dashboard/user/42",
                 "/dashboard/chats",
                 "/dashboard/events"}) {
-            mockMvc.perform(get(url).with(user(ADMIN)))
-                    .andExpect(status().isOk());
+            http.as(ADMIN).get().uri(url).exchange()
+                    .expectStatus().isOk();
         }
     }
 
@@ -151,9 +140,9 @@ class DashboardAccessIsolationIntegrationTest {
                 "/dashboard/me",
                 "/dashboard/api/stats/overview",
                 "/dashboard/api/me/overview"}) {
-            mockMvc.perform(get(url))
-                    .andExpect(status().is3xxRedirection())
-                    .andExpect(redirectedUrl("/dashboard/login"));
+            http.anonymous().get().uri(url).exchange()
+                    .expectStatus().is3xxRedirection()
+                    .expectHeader().value("Location", actual -> http.assertLocation("/dashboard/login", actual));
         }
     }
 
@@ -167,16 +156,16 @@ class DashboardAccessIsolationIntegrationTest {
                 "/dashboard/api/stats/chats",
                 "/dashboard/api/stats/timeseries",
                 "/dashboard/api/stats/status-breakdown"}) {
-            mockMvc.perform(get(url).with(user(USER_42)))
-                    .andExpect(status().isForbidden());
+            http.as(USER_42).get().uri(url).exchange()
+                    .expectStatus().isForbidden();
         }
     }
 
     @Test
     @DisplayName("USER IDOR-попытка → 403 (чужой botUserId в stats/user/{id})")
     void userCannotReachOtherUserStats() throws Exception {
-        mockMvc.perform(get("/dashboard/api/stats/user/99").with(user(USER_42)))
-                .andExpect(status().isForbidden());
+        http.as(USER_42).get().uri("/dashboard/api/stats/user/99").exchange()
+                .expectStatus().isForbidden();
     }
 
     @Test
@@ -184,13 +173,13 @@ class DashboardAccessIsolationIntegrationTest {
         for (String url : new String[]{"/dashboard/me", "/dashboard/about", "/dashboard/subscriptions",
                 "/dashboard/api/me", "/dashboard/api/me/overview?userId=99", "/dashboard/api/me/events",
                 "/dashboard/api/stats/overview", "/dashboard/api/stats/recent", "/dashboard/api/stats/user/42"}) {
-            mockMvc.perform(get(url).with(user(USER_42))).andExpect(status().isForbidden());
+            http.as(USER_42).get().uri(url).exchange().expectStatus().isForbidden();
         }
     }
 
     @Test
     void adminCanOpenMePage() throws Exception {
-        mockMvc.perform(get("/dashboard/me").with(user(ADMIN))).andExpect(status().isOk());
+        http.as(ADMIN).get().uri("/dashboard/me").exchange().expectStatus().isOk();
     }
 
     // ─── Cache-Control: HTML дашборда не должен кэшироваться ────────────────
@@ -207,20 +196,18 @@ class DashboardAccessIsolationIntegrationTest {
                 "/dashboard/users",
                 "/dashboard/chats",
                 "/dashboard/events"}) {
-            mockMvc.perform(get(url).with(user(ADMIN)))
-                    .andExpect(status().isOk())
-                    .andExpect(header().string("Cache-Control",
-                            org.hamcrest.Matchers.containsString("no-store")));
+            http.as(ADMIN).get().uri(url).exchange()
+                    .expectStatus().isOk()
+                    .expectHeader().value("Cache-Control", value -> org.hamcrest.MatcherAssert.assertThat(value, org.hamcrest.Matchers.containsString("no-store")));
         }
     }
 
     @Test
     @DisplayName("login-страница тоже no-store (mini-app entry не должен кэшироваться)")
     void loginPageIsNoStore() throws Exception {
-        mockMvc.perform(get("/dashboard/login"))
-                .andExpect(status().isOk())
-                .andExpect(header().string("Cache-Control",
-                        org.hamcrest.Matchers.containsString("no-store")));
+        http.anonymous().get().uri("/dashboard/login").exchange()
+                .expectStatus().isOk()
+                .expectHeader().value("Cache-Control", value -> org.hamcrest.MatcherAssert.assertThat(value, org.hamcrest.Matchers.containsString("no-store")));
     }
 
     @Test
@@ -229,19 +216,20 @@ class DashboardAccessIsolationIntegrationTest {
                 com.tcleaner.dashboard.domain.DashboardRole.ADMIN, null);
         for (String path : new String[]{"/dashboard/overview", "/dashboard/api/stats/users",
                 "/dashboard/api/stats/recent", "/dashboard/api/subscriptions"}) {
-            mockMvc.perform(get(path).with(user(legacy)).cookie(new jakarta.servlet.http.Cookie("tg_uid", "999")))
-                    .andExpect(status().isForbidden());
-            mockMvc.perform(get(path).with(user("admin").roles("ADMIN")))
-                    .andExpect(status().isForbidden());
+            http.as(legacy, "tg_uid=999").get().uri(path).exchange()
+                    .expectStatus().isForbidden();
+            http.as(org.springframework.security.core.userdetails.User.withUsername("admin").password("unused").roles("ADMIN").build()).get()
+                    .uri(path).exchange()
+                    .expectStatus().isForbidden();
         }
     }
 
     @Test
     void dashboardEventsDoNotExposeArbitraryLegacyWorkerDiagnostics() throws Exception {
-        em.createNativeQuery("UPDATE export_events SET status='FAILED', error_message=? WHERE task_id='a1'")
-                .setParameter(1, "private-diagnostic-test-only").executeUpdate();
-        var result = mockMvc.perform(get("/dashboard/api/stats/recent").with(user(ADMIN)))
-                .andExpect(status().isOk()).andReturn().getResponse().getContentAsString();
+        org.assertj.core.api.Assertions.assertThat(jdbc.update("UPDATE export_events SET status='FAILED', error_message=? WHERE task_id='a1'",
+                "private-diagnostic-test-only")).isEqualTo(1);
+        var result = http.as(ADMIN).get().uri("/dashboard/api/stats/recent").exchange()
+                .expectStatus().isOk().expectBody(String.class).returnResult().getResponseBody();
         org.assertj.core.api.Assertions.assertThat(result).contains("a1", "FAILED")
                 .doesNotContain("private-diagnostic-test-only");
     }

@@ -11,12 +11,19 @@ from pyrogram.raw.functions.messages import GetHistory
 from pyrogram.session import Session
 
 from export_timing import measure_export
+from main import ExportWorker
+from .redis_fixture import redis_client
 from pyrogram_client import (
     ExportCancelled,
     TelegramClient,
     _ACTIVE_CANCEL_CHECK,
     _iterate_with_cancel_check,
+    _flood_seconds,
 )
+
+
+def test_flood_seconds_uses_real_kurigram_error():
+    assert _flood_seconds(FloodWait(value=30)) == 30
 
 
 @pytest.mark.asyncio
@@ -70,13 +77,16 @@ async def test_global_invoke_guard_forces_zero_threshold():
 
 
 @pytest.mark.asyncio
-async def test_shared_cooldown_wait_observes_export_cancellation():
-    client = TelegramClient.__new__(TelegramClient)
-    client.redis_client = None
-    TelegramClient._global_flood_until = __import__("time").monotonic() + 60
+async def test_shared_cooldown_wait_observes_export_cancellation(redis_client):
+    client = TelegramClient()
+    client.redis_client = redis_client
+    worker = ExportWorker()
+    worker.control_redis = redis_client
+    await client._record_global_floodwait(60)
+    await redis_client.set("cancel_export:guard", "1")
 
     async def cancelled():
-        return True
+        return await worker.is_cancelled("guard")
 
     try:
         with pytest.raises(ExportCancelled):

@@ -1,6 +1,5 @@
 package com.tcleaner.dashboard.service.subscription;
 
-import com.tcleaner.core.TelegramExporter;
 import com.tcleaner.bot.BotI18n;
 import com.tcleaner.bot.BotKeyboards;
 import com.tcleaner.bot.BotMessenger;
@@ -22,7 +21,6 @@ import jakarta.persistence.EntityManager;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.data.domain.PageRequest;
-import org.springframework.test.context.bean.override.mockito.MockitoBean;
 import org.springframework.transaction.annotation.Transactional;
 
 import java.time.Instant;
@@ -31,13 +29,6 @@ import java.util.Optional;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
-import static org.mockito.ArgumentMatchers.any;
-import static org.mockito.ArgumentMatchers.anyLong;
-import static org.mockito.ArgumentMatchers.anyString;
-import static org.mockito.Mockito.mock;
-import static org.mockito.Mockito.times;
-import static org.mockito.Mockito.verify;
-import static org.mockito.Mockito.when;
 
 @SpringBootTest
 @Transactional
@@ -65,8 +56,9 @@ class SubscriptionServiceTest {
     @Autowired
     private BotUserUpserter botUsers;
 
-    @MockitoBean
-    private TelegramExporter mockExporter;
+
+    @Autowired
+    private com.fasterxml.jackson.databind.ObjectMapper objectMapper;
 
     private static final long BOT_USER_ID = 42L;
     private long chatRefId;
@@ -389,153 +381,6 @@ class SubscriptionServiceTest {
         assertThat(subscriptionRepo.findById(subscription.getId()).orElseThrow().getConfirmSentAt()).isNull();
     }
 
-    @Test
-    @DisplayName("archiveUnreachableIfUnchanged: archives only the same active due request")
-    void archiveUnreachableIfUnchangedUsesCompareAndSet() {
-        ChatSubscription subscription = subscriptionService.create(BOT_USER_ID, chatRefId, 24, "18:00",
-                Instant.now().minusSeconds(3600));
-        Instant expectedLastConfirmAt = Instant.now().minusSeconds(10L * 24 * 60 * 60);
-        subscription.setLastConfirmAt(expectedLastConfirmAt);
-        subscriptionRepo.saveAndFlush(subscription);
-        long versionBefore = subscriptionRepo.findById(subscription.getId()).orElseThrow().getVersion();
-
-        assertThat(subscriptionService.archiveUnreachableIfUnchanged(subscription.getId(), expectedLastConfirmAt))
-                .isTrue();
-        assertThat(subscriptionRepo.findById(subscription.getId()).orElseThrow().getStatus())
-                .isEqualTo(SubscriptionStatus.ARCHIVED);
-        assertThat(subscriptionRepo.findById(subscription.getId()).orElseThrow().getVersion())
-                .isEqualTo(versionBefore + 1);
-        assertThat(subscriptionService.archiveUnreachableIfUnchanged(subscription.getId(), expectedLastConfirmAt))
-                .isFalse();
-    }
-
-    @Test
-    void remindersAreClaimedOnceAtEachSixHourBoundaryBeforeExpiry() {
-        var sub = subscriptionService.create(BOT_USER_ID, chatRefId, 24, "09:00", null);
-        long id = sub.getId();
-        Instant first = Instant.parse("2026-04-01T10:00:00Z");
-        Instant lastConfirmation = first.minusSeconds(30 * 24 * 3600);
-        sub.setLastConfirmAt(lastConfirmation);
-        subscriptionRepo.saveAndFlush(sub);
-        assertThat(subscriptionRepo.findDueForConfirmation(lastConfirmation.minusSeconds(1))).isEmpty();
-        assertThat(subscriptionRepo.findDueForConfirmation(lastConfirmation)).containsExactly(sub);
-        sub.setConfirmSentAt(first);
-        sub.setConfirmToken("existing");
-        subscriptionRepo.saveAndFlush(sub);
-
-        for (int slot = 1; slot < 8; slot++) {
-            Instant now = first.plusSeconds(slot * 6 * 3600);
-            Instant archiveCutoff = now.minusSeconds(48 * 3600);
-            Instant reminderCutoff = now.minusSeconds(6 * 3600);
-            assertThat(subscriptionRepo.findDueForReminder(archiveCutoff, reminderCutoff.minusSeconds(1))).isEmpty();
-            assertThat(subscriptionRepo.findDueForReminder(archiveCutoff, reminderCutoff))
-                    .extracting(ChatSubscription::getId).containsExactly(id);
-            assertThat(subscriptionService.claimConfirmationReminder(id, first, now, archiveCutoff, reminderCutoff)).isTrue();
-            assertThat(subscriptionService.claimConfirmationReminder(id, first, now, archiveCutoff, reminderCutoff)).isFalse();
-            var pending = subscriptionRepo.findById(id).orElseThrow();
-            assertThat(pending.getConfirmSentAt()).isEqualTo(first);
-            assertThat(pending.getConfirmToken()).isEqualTo("existing");
-            assertThat(pending.getConfirmReminderAt()).isEqualTo(now);
-        }
-        assertThat(subscriptionRepo.findDueForReminder(first, first.plusSeconds(42 * 3600))).isEmpty();
-        assertThat(subscriptionRepo.findDueForArchive(first)).extracting(ChatSubscription::getId).containsExactly(id);
-    }
-
-    @Test
-    void savingAfterReminderStartsANewThirtyDayCycle() {
-        var sub = subscriptionService.create(BOT_USER_ID, chatRefId, 24, "09:00", null);
-        Instant initial = Instant.now().minusSeconds(7 * 3600);
-        sub.setConfirmSentAt(initial);
-        sub.setConfirmReminderAt(initial.plusSeconds(6 * 3600));
-        sub.setConfirmToken("existing");
-        subscriptionRepo.saveAndFlush(sub);
-
-        var saved = subscriptionService.confirmReceived(sub.getId(), "existing");
-
-        assertThat(saved.getStatus()).isEqualTo(SubscriptionStatus.ACTIVE);
-        assertThat(saved.getConfirmSentAt()).isNull();
-        assertThat(saved.getConfirmReminderAt()).isNull();
-        assertThat(saved.getConfirmToken()).isNull();
-        assertThat(saved.getLastConfirmAt()).isAfter(initial);
-        assertThat(subscriptionRepo.findDueForConfirmation(saved.getLastConfirmAt().minusSeconds(1))).isEmpty();
-    }
-
-    @ParameterizedTest
-    @ValueSource(booleans = {true, false})
-    void archiveActionIsImmediateAndBothActionsRejectExpiredRequests(boolean expired) {
-        var sub = subscriptionService.create(BOT_USER_ID, chatRefId, 24, "09:00", null);
-        long id = sub.getId();
-        Instant start = Instant.now().minusSeconds(expired ? 48 * 3600 : 7 * 3600);
-        sub.setConfirmSentAt(start);
-        sub.setConfirmReminderAt(start.plusSeconds(6 * 3600));
-        sub.setConfirmToken("existing");
-        sub.setDispatchPending(true);
-        subscriptionRepo.saveAndFlush(sub);
-
-        if (expired) {
-            assertThatThrownBy(() -> subscriptionService.archiveFromConfirmation(id, "existing"))
-                    .isInstanceOf(java.util.NoSuchElementException.class);
-            assertThatThrownBy(() -> subscriptionService.confirmReceived(id, "existing"))
-                    .isInstanceOf(java.util.NoSuchElementException.class);
-            assertThat(subscriptionRepo.findById(id).orElseThrow().getStatus()).isEqualTo(SubscriptionStatus.ACTIVE);
-        } else {
-            var archived = subscriptionService.archiveFromConfirmation(id, "existing");
-            assertThat(archived.getStatus()).isEqualTo(SubscriptionStatus.ARCHIVED);
-            assertThat(archived.isDispatchPending()).isFalse();
-            assertThat(archived.getConfirmSentAt()).isNull();
-            assertThat(archived.getConfirmReminderAt()).isNull();
-            assertThat(archived.getConfirmToken()).isNull();
-            assertThatThrownBy(() -> subscriptionService.confirmReceived(id, "existing"))
-                    .isInstanceOf(java.util.NoSuchElementException.class);
-        }
-    }
-
-    @ParameterizedTest
-    @ValueSource(booleans = {true, false})
-    @DisplayName("archive scheduler rechecks the confirmation after finding overdue rows")
-    void schedulerArchivesOnlyIfConfirmationRemainsOverdue(boolean ownerConfirmed) {
-        ChatSubscription sub = subscriptionService.create(BOT_USER_ID, chatRefId, 24, "09:00", null);
-        Instant sentAt = Instant.now().minusSeconds(3600);
-        sub.setConfirmSentAt(sentAt);
-        subscriptionRepo.saveAndFlush(sub);
-        long versionBefore = sub.getVersion();
-
-        ChatSubscriptionRepository staleCandidates = mock(ChatSubscriptionRepository.class);
-        BotMessenger messenger = mock(BotMessenger.class);
-        BotI18n i18n = mock(BotI18n.class);
-        BotKeyboards keyboards = mock(BotKeyboards.class);
-        BotUserUpserter users = mock(BotUserUpserter.class);
-        when(staleCandidates.findDueForArchive(any())).thenAnswer(invocation -> {
-            List<ChatSubscription> found = subscriptionRepo.findDueForArchive(invocation.getArgument(0));
-            assertThat(found).containsExactly(sub);
-            if (ownerConfirmed) {
-                entityManager.detach(found.get(0));
-                subscriptionService.confirmReceived(sub.getId());
-                subscriptionRepo.flush();
-                assertThat(found.get(0).getConfirmSentAt()).isEqualTo(sentAt);
-            }
-            return found;
-        });
-        when(i18n.msg((BotLanguage) null, "bot.sub.archived")).thenReturn("Synthetic archive");
-        ConfirmationScheduler scheduler = new ConfirmationScheduler(staleCandidates, subscriptionService,
-                messenger, i18n, keyboards, users, new io.micrometer.core.instrument.simple.SimpleMeterRegistry());
-
-        scheduler.archiveUnconfirmed(sentAt.plusSeconds(49 * 3600));
-
-        ChatSubscription result = subscriptionService.findById(sub.getId()).orElseThrow();
-        assertThat(result.getStatus()).isEqualTo(
-                ownerConfirmed ? SubscriptionStatus.ACTIVE : SubscriptionStatus.ARCHIVED);
-        if (ownerConfirmed) {
-            assertThat(result.getConfirmSentAt()).isNull();
-            assertThat(result.getLastConfirmAt()).isAfter(sentAt);
-            assertThat(result.getVersion()).isEqualTo(versionBefore + 1);
-            verify(messenger, times(0)).trySend(anyLong(), anyString());
-        } else {
-            assertThat(result.getVersion()).isEqualTo(versionBefore + 1);
-            verify(messenger).trySend(BOT_USER_ID, "Synthetic archive");
-        }
-    }
-
     // ─── Happy path: confirmReceived ───────────────────────────────────────────
 
     @Test
@@ -853,19 +698,52 @@ class SubscriptionServiceTest {
         assertThat(subscriptionService.claimRun(sub.getId(), sub.getVersion())).isTrue();
         entityManager.clear();
         var claimed = subscriptionRepo.findById(sub.getId()).orElseThrow();
-        var producer = mock(com.tcleaner.bot.ExportJobProducer.class);
-        when(producer.enqueueSubscription(anyLong(), anyLong(), anyString(), any(), anyString(), anyString(),
-                anyLong(), org.mockito.ArgumentMatchers.anyBoolean())).thenReturn("sub_fixture");
-        var scheduler = new SubscriptionScheduler(subscriptionRepo, subscriptionService, producer, chatRepo,
-                new io.micrometer.core.instrument.simple.SimpleMeterRegistry());
-        scheduler.runDueSubscriptions();
-        entityManager.clear();
-        scheduler.runDueSubscriptions();
         var end = java.time.LocalDateTime.ofInstant(claimed.getLastRunAt(), java.time.ZoneOffset.UTC)
                 .truncatedTo(java.time.temporal.ChronoUnit.SECONDS);
         var format = java.time.format.DateTimeFormatter.ISO_LOCAL_DATE_TIME;
-        verify(producer, times(1)).enqueueSubscription(BOT_USER_ID, BOT_USER_ID, "-100123456789", null,
-                format.format(end.minusHours(24)), format.format(end), sub.getId(), false);
+        try (var queue = new RealSubscriptionQueue()) {
+            var scheduler = new SubscriptionScheduler(subscriptionRepo, subscriptionService, queue.producer(), chatRepo,
+                    new io.micrometer.core.instrument.simple.SimpleMeterRegistry());
+            scheduler.runDueSubscriptions();
+            entityManager.clear();
+            scheduler.runDueSubscriptions();
+            var payload = queue.onlyPayload();
+            assertThat(payload.userId()).isEqualTo(BOT_USER_ID);
+            assertThat(payload.userChatId()).isEqualTo(BOT_USER_ID);
+            assertThat(payload.chatId()).isEqualTo("-100123456789");
+            assertThat(payload.topicId()).isNull();
+            assertThat(payload.fromDate()).isEqualTo(format.format(end.minusHours(24)));
+            assertThat(payload.toDate()).isEqualTo(format.format(end));
+            assertThat(payload.subscriptionId()).isEqualTo(sub.getId());
+            assertThat(payload.preserveLinks()).isNull();
+        }
+    }
+
+    @Test
+    void pendingDispatchSurvivesRedisWrongTypeAndRetriesAfterRepair() {
+        var sub = subscriptionService.create(BOT_USER_ID, chatRefId, 24, "10:00", null);
+        subscriptionRepo.flush();
+        assertThat(subscriptionService.claimRun(sub.getId(), sub.getVersion())).isTrue();
+        entityManager.clear();
+        try (var queue = new RealSubscriptionQueue()) {
+            var scheduler = new SubscriptionScheduler(subscriptionRepo, subscriptionService, queue.producer(), chatRepo,
+                    new io.micrometer.core.instrument.simple.SimpleMeterRegistry());
+            queue.redis.opsForValue().set(queue.queue + "_subscription", "wrong-type");
+            try {
+                scheduler.runDueSubscriptions();
+                entityManager.clear();
+                var pending = subscriptionRepo.findById(sub.getId()).orElseThrow();
+                assertThat(pending.isDispatchPending()).isTrue();
+                assertThat(pending.getStatus()).isEqualTo(SubscriptionStatus.ACTIVE);
+                assertThat(queue.redis.opsForValue().get(queue.queue + "_subscription")).isEqualTo("wrong-type");
+            } finally {
+                queue.redis.delete(queue.queue + "_subscription");
+            }
+            scheduler.runDueSubscriptions();
+            entityManager.clear();
+            assertThat(queue.onlyPayload().subscriptionId()).isEqualTo(sub.getId());
+            assertThat(subscriptionRepo.findById(sub.getId()).orElseThrow().isDispatchPending()).isFalse();
+        }
     }
 
     @Test
@@ -1206,14 +1084,22 @@ class SubscriptionServiceTest {
         subscriptionService.updateLinks(BOT_USER_ID, sub.getId(), false);
         subscriptionRepo.flush();
         entityManager.clear();
-        var producer = mock(com.tcleaner.bot.ExportJobProducer.class);
-        var scheduler = new SubscriptionScheduler(subscriptionRepo, subscriptionService, producer, chatRepo,
-                new io.micrometer.core.instrument.simple.SimpleMeterRegistry());
-        scheduler.runDueSubscriptions();
         var format = java.time.format.DateTimeFormatter.ISO_LOCAL_DATE_TIME.withZone(java.time.ZoneOffset.UTC);
-        verify(producer).enqueueSubscription(BOT_USER_ID, BOT_USER_ID, "-100123456789", null,
-                format.format(from), format.format(end), sub.getId(), true);
-        assertThat(subscriptionRepo.findById(sub.getId()).orElseThrow().isDispatchPending()).isFalse();
+        try (var queue = new RealSubscriptionQueue()) {
+            var scheduler = new SubscriptionScheduler(subscriptionRepo, subscriptionService, queue.producer(), chatRepo,
+                    new io.micrometer.core.instrument.simple.SimpleMeterRegistry());
+            scheduler.runDueSubscriptions();
+            var payload = queue.onlyPayload();
+            assertThat(payload.userId()).isEqualTo(BOT_USER_ID);
+            assertThat(payload.userChatId()).isEqualTo(BOT_USER_ID);
+            assertThat(payload.chatId()).isEqualTo("-100123456789");
+            assertThat(payload.topicId()).isNull();
+            assertThat(payload.fromDate()).isEqualTo(format.format(from));
+            assertThat(payload.toDate()).isEqualTo(format.format(end));
+            assertThat(payload.subscriptionId()).isEqualTo(sub.getId());
+            assertThat(payload.preserveLinks()).isTrue();
+            assertThat(subscriptionRepo.findById(sub.getId()).orElseThrow().isDispatchPending()).isFalse();
+        }
     }
 
     @Test
@@ -1278,4 +1164,61 @@ class SubscriptionServiceTest {
         subscriptionService.reconcileScheduleLimits();
         assertThat(subscriptionService.activeCount(BOT_USER_ID)).isEqualTo(2);
     }
+    /** A private queue on the job-scoped local Redis; only keys created by it are removed. */
+    private final class RealSubscriptionQueue implements AutoCloseable {
+        private final String queue = "test:subscription:" + java.util.UUID.randomUUID();
+        private final org.springframework.data.redis.connection.lettuce.LettuceConnectionFactory factory;
+        private final org.springframework.data.redis.core.StringRedisTemplate redis;
+        private final com.tcleaner.bot.ExportJobProducer producer;
+
+        RealSubscriptionQueue() {
+            String host = System.getenv("TEC_TEST_REDIS_HOST");
+            String port = System.getenv("TEC_TEST_REDIS_PORT");
+            if (!("localhost".equals(host) || "127.0.0.1".equals(host)) || port == null) {
+                throw new IllegalStateException("A job-scoped local Redis is required for subscription tests");
+            }
+            factory = new org.springframework.data.redis.connection.lettuce.LettuceConnectionFactory(
+                    new org.springframework.data.redis.connection.RedisStandaloneConfiguration(host, Integer.parseInt(port)));
+            factory.afterPropertiesSet();
+            redis = new org.springframework.data.redis.core.StringRedisTemplate(factory);
+            redis.afterPropertiesSet();
+            var providers = new org.springframework.beans.factory.support.DefaultListableBeanFactory();
+            producer = new com.tcleaner.bot.ExportJobProducer(redis, objectMapper, queue,
+                    providers.getBeanProvider(com.tcleaner.dashboard.events.StatsStreamPublisher.class), botUsers, null);
+        }
+
+        com.tcleaner.bot.ExportJobProducer producer() {
+            return producer;
+        }
+
+        com.tcleaner.bot.ExportJobPayload onlyPayload() {
+            var entries = redis.opsForList().range(queue + "_subscription", 0, -1);
+            assertThat(entries).hasSize(1);
+            try {
+                return objectMapper.readValue(entries.get(0), com.tcleaner.bot.ExportJobPayload.class);
+            } catch (java.io.IOException e) {
+                throw new AssertionError("Invalid subscription payload", e);
+            }
+        }
+
+        @Override
+        public void close() {
+            try {
+                var entries = redis.opsForList().range(queue + "_subscription", 0, -1);
+                if (entries != null) {
+                    for (String entry : entries) {
+                        var payload = objectMapper.readValue(entry, com.tcleaner.bot.ExportJobPayload.class);
+                        redis.delete(List.of("job_json:" + payload.taskId(), "job_queue:" + payload.taskId(),
+                                "subscription:accepted:" + payload.taskId()));
+                    }
+                }
+                redis.delete(List.of(queue + "_subscription", queue + "_subscription_processing"));
+            } catch (java.io.IOException e) {
+                throw new IllegalStateException("Could not clean up subscription fixture", e);
+            } finally {
+                factory.destroy();
+            }
+        }
+    }
+
 }

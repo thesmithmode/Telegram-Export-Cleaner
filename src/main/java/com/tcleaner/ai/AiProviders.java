@@ -6,21 +6,14 @@ import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Service;
 
-import java.io.ByteArrayOutputStream;
 import java.math.BigDecimal;
 import java.net.URI;
-import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
-import java.net.http.HttpResponse;
-import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
-import java.util.concurrent.CompletableFuture;
-import java.util.concurrent.CompletionStage;
-import java.util.concurrent.Flow;
 
 @Service
 public class AiProviders {
@@ -96,7 +89,7 @@ public class AiProviders {
             this.providerStatus = null;
             this.diagnosticCode = diagnosticCode;
         }
-        private Failure(Error error, int status, String code) {
+        Failure(Error error, int status, String code) {
             this(error, status, "Z.ai", code);
         }
         Failure(Error error, int status, String providerName, String code) {
@@ -186,7 +179,7 @@ public class AiProviders {
         }
     }
 
-    private enum Protocol { RESPONSES, MESSAGES, GEMINI, CHAT }
+    enum Protocol { RESPONSES, MESSAGES, GEMINI, CHAT }
 
     private final java.util.function.LongSupplier nanoTime;
     private final ObjectMapper json;
@@ -398,10 +391,7 @@ public class AiProviders {
                 return Verification.DEFERRED;
             }
             JsonNode models = call(secret, "/models", null);
-            if (!(protocol == Protocol.GEMINI ? models.path("models") : models.path("data")).isArray()) {
-                throw new Failure(Error.RESPONSE);
-            }
-            return Verification.VERIFIED;
+            return AiProviderResponse.verified(protocol, models);
         }
 
         @Override
@@ -569,46 +559,7 @@ public class AiProviders {
                     yield call(secret, "/chat/completions", request);
                 }
             };
-            StringBuilder output = new StringBuilder();
-            switch (protocol) {
-                case RESPONSES -> {
-                    if ("incomplete".equals(result.path("status").textValue())
-                            && "max_output_tokens".equals(result.at("/incomplete_details/reason").textValue())) {
-                        throw new Failure(Error.OUTPUT_LIMIT);
-                    }
-                    requireComplete(result.path("status"), "completed");
-                    for (JsonNode item : result.path("output")) {
-                        requireComplete(item.path("status"), "completed");
-                        for (JsonNode part : item.path("content")) {
-                            if ("output_text".equals(part.path("type").asText())) {
-                                appendText(output, part);
-                            }
-                        }
-                    }
-                }
-                case MESSAGES -> {
-                    requireComplete(result.path("stop_reason"), "end_turn", "max_tokens");
-                    for (JsonNode part : result.path("content")) {
-                        if ("text".equals(part.path("type").asText())) {
-                            appendText(output, part);
-                        }
-                    }
-                }
-                case GEMINI -> {
-                    JsonNode candidate = result.at("/candidates/0");
-                    requireComplete(candidate.path("finishReason"), "STOP", "MAX_TOKENS");
-                    for (JsonNode part : candidate.at("/content/parts")) {
-                        if (!part.path("thought").asBoolean()) {
-                            appendText(output, part);
-                        }
-                    }
-                }
-                case CHAT -> { return chatText(result); }
-            }
-            if (output.toString().isBlank()) {
-                throw new Failure(Error.RESPONSE);
-            }
-            return output.toString().strip();
+            return AiProviderContent.text(protocol, result);
         }
 
         private JsonNode call(byte[] secret, String route, Object body) {
@@ -617,92 +568,9 @@ public class AiProviders {
 
         private JsonNode call(byte[] secret, String route, Object body, Duration timeout) {
             try {
-                var request = HttpRequest.newBuilder(URI.create(base + route))
-                        .timeout(timeout)
-                        .header("Accept", "application/json");
-                String auth = new String(secret, StandardCharsets.US_ASCII);
-                switch (protocol) {
-                    case GEMINI -> request.header("x-goog-api-key", auth);
-                    case MESSAGES -> request.header("x-api-key", auth).header("anthropic-version", "2023-06-01");
-                    default -> request.header("Authorization", "Bearer " + auth);
-                }
-                if (body != null) {
-                    request.header("Content-Type", "application/json")
-                            .POST(HttpRequest.BodyPublishers.ofByteArray(json.writeValueAsBytes(body)));
-                }
-                Reply response = transport.send(request.build());
-                int code = response.status();
-                if (code == 403) {
-                    throw zaiFailure(body == null ? Error.CATALOG_FORBIDDEN : Error.POLICY, code, response.body());
-                }
-                if (code == 401
-                        || protocol == Protocol.GEMINI && code == 400 && geminiInvalidKey(response.body())) {
-                    throw zaiFailure(Error.AUTH, code, response.body());
-                }
-                if (code == 402 || code == 429) {
-                    if ("zai".equals(id)) {
-                        String reason = zaiErrorCode(response.body());
-                        Error error = code == 429 ? switch (reason) {
-                            case "1305" -> Error.OVERLOAD;
-                            case "1311", "1315" -> Error.POLICY;
-                            default -> Error.QUOTA;
-                        } : Error.QUOTA;
-                        throw new Failure(error, code, reason);
-                    }
-                    if (code == 429 && "openai".equals(id) && !openAiQuotaError(providerError(json, response.body()))) {
-                        throw new Failure(Error.OVERLOAD);
-                    }
-                    throw new Failure(Error.QUOTA);
-                }
-                if (code == 404) {
-                    throw zaiFailure(Error.MODEL, code, response.body());
-                }
-                if (code == 413 && body != null) {
-                    throw zaiFailure(Error.CONTEXT, code, response.body());
-                }
-                if (code == 400 && body != null) {
-                    String reason = providerErrorCode(response.body());
-                    if ("zai".equals(id)) {
-                        switch (reason) {
-                            case "1301" -> throw zaiFailure(Error.POLICY, code, response.body());
-                            case "1261" -> throw zaiFailure(Error.CONTEXT, code, response.body());
-                            case "1211", "1212" -> throw zaiFailure(Error.MODEL, code, response.body());
-                            default -> { /* The other 400 errors use the common parsing below. */ }
-                        }
-                    }
-                    if (contextError(response.body())) {
-                        throw zaiFailure(Error.CONTEXT, code, response.body());
-                    }
-                    if (!reason.isEmpty()) {
-                        if ("model_not_found".equals(reason) || "model_not_supported".equals(reason)) {
-                            throw zaiFailure(Error.MODEL, code, response.body());
-                        }
-                    }
-                }
-                if (code < 200 || code >= 300) {
-                    throw zaiFailure(code == 503 || code == 529 ? Error.OVERLOAD
-                            : code == 408 || code == 504 ? Error.TIMEOUT
-                            : code >= 500 ? Error.NETWORK : Error.RESPONSE, code, response.body());
-                }
-                JsonNode result = json.readTree(response.body());
-                if (result == null || !result.isObject()) {
-                    throw zaiFailure(Error.RESPONSE, code, response.body());
-                }
-                JsonNode businessCode = result.at("/base_resp/status_code");
-                if (!businessCode.isMissingNode() && businessCode.asInt(-1) != 0) {
-                    throw new Failure("minimax".equals(id) ? switch (businessCode.asInt()) {
-                        case 1001 -> Error.TIMEOUT;
-                        case 1002, 1008 -> Error.QUOTA;
-                        case 1004, 2049 -> Error.AUTH;
-                        case 1026, 1027, 1046 -> Error.POLICY;
-                        case 2022 -> Error.MODEL;
-                        default -> Error.RESPONSE;
-                    } : Error.RESPONSE);
-                }
-                if (result.hasNonNull("error")) {
-                    throw zaiFailure(Error.RESPONSE, code, response.body());
-                }
-                return result;
+                HttpRequest request = AiProviderRequest.build(json, protocol, base, route, secret, body, timeout);
+                Reply response = transport.send(request);
+                return new AiProviderResponse(json, id).read(response.status(), body != null, response.body());
             } catch (Failure ex) {
                 throw ex;
             } catch (InterruptedException ex) {
@@ -717,26 +585,6 @@ public class AiProviders {
             }
         }
 
-        private Failure zaiFailure(Error error, int status, byte[] response) {
-            return "zai".equals(id) ? new Failure(error, status, zaiErrorCode(response)) : new Failure(error);
-        }
-    }
-
-    private boolean contextError(byte[] response) {
-        try {
-            var body = json.readTree(response);
-            if (body == null) {
-                return false;
-            }
-            String code = body.at("/error/code").asText("");
-            String message = body.at("/error/message").asText("").toLowerCase(java.util.Locale.ROOT);
-            return "context_length_exceeded".equals(code) || message.contains("prompt is too long")
-                    || message.contains("maximum context length")
-                    || (message.contains("input token count")
-                        && (message.contains("exceeds") || message.contains("model only supports up to")));
-        } catch (java.io.IOException ex) {
-            return false;
-        }
     }
 
     static JsonNode providerError(ObjectMapper json, byte[] response) {
@@ -759,46 +607,12 @@ public class AiProviders {
         };
     }
 
-    private String providerErrorCode(byte[] response) {
-        return providerError(json, response).path("code").asText("");
-    }
-
-    private String zaiErrorCode(byte[] response) {
-        String code = providerErrorCode(response);
-        return code.matches("[0-9]{4}") ? code : "unknown";
-    }
-
-    private boolean geminiInvalidKey(byte[] response) {
-        try {
-            var body = json.readTree(response);
-            return body != null && java.util.stream.StreamSupport.stream(
-                            body.path("error").path("details").spliterator(), false)
-                    .anyMatch(detail -> "API_KEY_INVALID".equals(detail.path("reason").asText()));
-        } catch (java.io.IOException ex) {
-            return false;
-        }
-    }
-
-    private static void requireComplete(JsonNode status, String expected, String limit) {
-        if (limit.equals(status.textValue())) {
-            throw new Failure(Error.OUTPUT_LIMIT);
-        }
-        requireComplete(status, expected);
-    }
-
-    private static void requireComplete(JsonNode status, String expected) {
-        // Some compatible endpoints omit this field. Never accept explicit partial or failed states.
-        if (!status.isMissingNode() && !expected.equals(status.textValue())) {
-            throw new Failure(Error.RESPONSE);
-        }
-    }
-
     static String chatText(JsonNode result) {
         JsonNode choice = result.at("/choices/0");
         if (choice.hasNonNull("error")) {
             throw new Failure(Error.RESPONSE);
         }
-        requireComplete(choice.path("finish_reason"), "stop", "length");
+        AiProviderContent.requireComplete(choice.path("finish_reason"), "stop", "length");
         String text = choice.at("/message/content").textValue();
         if (text == null || text.isBlank()) {
             throw new Failure(Error.RESPONSE);
@@ -806,90 +620,8 @@ public class AiProviders {
         return text.strip();
     }
 
-    private static void appendText(StringBuilder output, JsonNode part) {
-        if (!output.isEmpty()) {
-            output.append('\n');
-        }
-        String text = part.path("text").textValue();
-        if (text == null) {
-            throw new Failure(Error.RESPONSE);
-        }
-        output.append(text);
-    }
-
-    private static boolean openRouterGet(HttpRequest request, String path) {
-        URI uri = request.uri();
-        return "GET".equals(request.method()) && "https".equals(uri.getScheme())
-                && "openrouter.ai".equalsIgnoreCase(uri.getRawAuthority())
-                && path.equals(uri.getRawPath());
-    }
-
     static Transport network() {
-        HttpClient client = HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(8))
-                .followRedirects(HttpClient.Redirect.NEVER).build();
-        return request -> {
-            boolean catalog = openRouterGet(request, "/api/v1/models/user");
-            // Bound the entire response, including a stalled body after successful headers.
-            Duration wait = request.timeout().orElse(Duration.ofSeconds(60));
-            var response = client.sendAsync(request, ignored -> new BoundedResponse(catalog ? 2_097_152 : 262_144));
-            try {
-                var result = response.get(wait.toNanos(), java.util.concurrent.TimeUnit.NANOSECONDS);
-                return new Reply(result.statusCode(), result.body());
-            } catch (java.util.concurrent.TimeoutException ex) {
-                throw new java.net.http.HttpTimeoutException("Response deadline exceeded");
-            } catch (java.util.concurrent.ExecutionException ex) {
-                // Preserve the typed error from the body subscriber or HttpClient.
-                if (ex.getCause() instanceof Exception cause) {
-                    throw cause;
-                }
-                throw ex;
-            } finally {
-                if (!response.isDone()) {
-                    response.cancel(true);
-                }
-            }
-        };
+        return AiProviderTransport.network();
     }
 
-    private static final class BoundedResponse implements HttpResponse.BodySubscriber<byte[]> {
-        private final CompletableFuture<byte[]> result = new CompletableFuture<>();
-        private final ByteArrayOutputStream buffer = new ByteArrayOutputStream();
-        private final int limit;
-        private Flow.Subscription subscription;
-
-        BoundedResponse(int limit) {
-            this.limit = limit;
-        }
-
-        public CompletionStage<byte[]> getBody() {
-            return result;
-        }
-
-        public void onSubscribe(Flow.Subscription value) {
-            subscription = value;
-            value.request(1);
-        }
-
-        public void onNext(List<ByteBuffer> buffers) {
-            for (ByteBuffer data : buffers) {
-                if (data.remaining() > limit - buffer.size()) {
-                    result.completeExceptionally(new Failure(Error.RESPONSE, "response_too_large"));
-                    subscription.cancel();
-                    return;
-                }
-                byte[] chunk = new byte[data.remaining()];
-                data.get(chunk);
-                buffer.writeBytes(chunk);
-            }
-            subscription.request(1);
-        }
-
-        public void onError(Throwable error) {
-            result.completeExceptionally(error);
-        }
-
-        public void onComplete() {
-            result.complete(buffer.toByteArray());
-        }
-    }
 }

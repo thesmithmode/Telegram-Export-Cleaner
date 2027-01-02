@@ -63,30 +63,54 @@ class ZaiLiveSmokeTest {
         };
     }
 
+    static final class RetryState {
+        private int overloadRetries;
+        private boolean timeoutRetried;
+        private int failures;
+        private boolean completed;
+
+        int overloadRetries() { return overloadRetries; }
+        boolean timeoutRetried() { return timeoutRetried; }
+        int failures() { return failures; }
+        String succeeded(String answer) {
+            if (completed) throw new IllegalStateException("Retry completed");
+            completed = true;
+            return answer;
+        }
+
+        long failed(AiProviders.Failure ex) {
+            if (completed) throw new IllegalStateException("Retry completed");
+            failures++;
+            if (ex.error() == AiProviders.Error.TIMEOUT && timeoutRetried) {
+                throw new TestAbortedException("Z.ai timeout persisted after retry", ex);
+            }
+            if (ex.error() == AiProviders.Error.TIMEOUT) {
+                timeoutRetried = true;
+                return RETRY_DELAY_MS;
+            }
+            String reason = overloadReason(ex);
+            if (overloadRetries++ == MAX_OVERLOAD_RETRIES) {
+                throw new TestAbortedException(reason, ex);
+            }
+            return RETRY_DELAY_MS;
+        }
+    }
+
     static String retrySyntheticRecap(Supplier<String> generate, Sleeper sleeper) throws InterruptedException {
         // Only this synthetic CI request may retry, never a user's paid/private export.
-        int overloadRetries = 0;
-        boolean timeoutRetried = false;
+        var retry = new RetryState();
         while (true) {
             try {
-                return generate.get();
+                return retry.succeeded(generate.get());
             } catch (AiProviders.Failure ex) {
-                if (ex.error() == AiProviders.Error.TIMEOUT && timeoutRetried) {
-                    throw new TestAbortedException("Z.ai timeout persisted after retry", ex);
-                }
+                long delay = retry.failed(ex);
                 if (ex.error() == AiProviders.Error.TIMEOUT) {
-                    timeoutRetried = true;
                     System.out.println("Z.ai timed out, retrying synthetic request once");
-                    sleeper.pause(RETRY_DELAY_MS);
-                    continue;
+                } else {
+                    System.out.printf("Z.ai temporarily overloaded (HTTP %d); retrying synthetic request in %ds%n",
+                            ex.providerStatus(), RETRY_DELAY_MS / 1_000);
                 }
-                String reason = overloadReason(ex);
-                if (overloadRetries++ == MAX_OVERLOAD_RETRIES) {
-                    throw new TestAbortedException(reason, ex);
-                }
-                System.out.printf("Z.ai temporarily overloaded (HTTP %d); retrying synthetic request in %ds%n",
-                        ex.providerStatus(), RETRY_DELAY_MS / 1_000);
-                sleeper.pause(RETRY_DELAY_MS);
+                sleeper.pause(delay);
             }
         }
     }

@@ -3,7 +3,9 @@ import asyncio
 import json
 import time
 
-import fakeredis.aioredis
+from .redis_fixture import redis_client
+from tests.java_fixture import real_java_service
+from tests.telegram_requests import delivery
 import pytest
 from redis.exceptions import ConnectionError as RedisConnectionError
 from unittest.mock import AsyncMock, MagicMock, call, patch
@@ -16,6 +18,8 @@ from message_cache import MessageCache
 from models import ExportRequest, ExportedMessage
 from pyrogram_client import ExportCancelled
 from queue_consumer import QueueConsumer
+from redis_ops import RedisKeys
+from worker_loop import publish_liveness, renew_waiting_leases
 
 def _make_mock_java_client():
     client = AsyncMock()
@@ -32,13 +36,11 @@ def _make_mock_java_client():
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("java_wins", [True, False])
-async def test_late_progress_card_reconciled_with_queue_reference(monkeypatch, java_wins):
-    monkeypatch.setattr(fakeredis.aioredis.FakeReader, "at_eof", lambda _: False, raising=False)
-    redis = fakeredis.aioredis.FakeRedis(server=fakeredis.FakeServer(), decode_responses=True)
+async def test_late_progress_card_reconciled_with_queue_reference(redis_client, java_wins):
+    redis = redis_client
     worker = ExportWorker()
     worker.control_redis = redis
     worker.java_client = _make_mock_java_client()
-    worker._get_queue_message_id = AsyncMock(return_value=None)
     job = ExportRequest(task_id="progress", user_id=42, user_chat_id=123, chat_id=100)
     tracker = await worker._create_tracker(job)
     worker.java_client.send_progress_update.side_effect = [None, 77, 77]
@@ -56,19 +58,28 @@ async def test_late_progress_card_reconciled_with_queue_reference(monkeypatch, j
     await redis.aclose()
 
 
-@pytest.mark.parametrize("redis_offline", [False, True])
-async def test_progress_final_edit_uses_concurrent_java_card(monkeypatch, redis_offline):
-    monkeypatch.setattr(fakeredis.aioredis.FakeReader, "at_eof", lambda _: False, raising=False)
-    redis = fakeredis.aioredis.FakeRedis(server=fakeredis.FakeServer(), decode_responses=True)
+@pytest.mark.parametrize("first_message", [None, 77])
+@pytest.mark.parametrize("redis_offline", [False, True], ids=["write-denied", "disconnected"])
+async def test_progress_final_edit_uses_concurrent_java_card(redis_client, redis_offline, first_message):
+    redis = redis_client
     worker = ExportWorker()
     worker.control_redis = redis
     worker.java_client = _make_mock_java_client()
-    worker._get_queue_message_id = AsyncMock(return_value=None)
     job = ExportRequest(task_id="progress", user_id=42, user_chat_id=123, chat_id=100)
     tracker = await worker._create_tracker(job)
-    worker.java_client.send_progress_update.side_effect = [77 if redis_offline else None, 77, 55]
-    with patch.object(redis, "pipeline", side_effect=ConnectionError()):
-        await tracker.start(total=100)
+    worker.java_client.send_progress_update.side_effect = [first_message, 77, 55]
+    if redis_offline:
+        async with redis.disconnected():
+            with pytest.raises(RedisConnectionError):
+                await redis.ping()
+            await tracker.start(total=100)
+    else:
+        await redis.execute_command("ACL", "SETUSER", "default", "-set")
+        try:
+            await tracker.start(total=100)
+        finally:
+            await redis.execute_command("ACL", "SETUSER", "default", "+set")
+    assert not await redis.exists("queue_msg:progress")
     await redis.set("queue_msg:progress", "123:55")
     await tracker.finalize(100)
     assert tracker.message_id == 55
@@ -89,9 +100,8 @@ def _assert_queue_message_ref_state_written(worker, task_id):
 
 
 @pytest.mark.asyncio
-async def test_delivery_recovery_evidence_expires_without_extending_staging_metadata(monkeypatch):
-    monkeypatch.setattr(fakeredis.aioredis.FakeReader, "at_eof", lambda _: False, raising=False)
-    redis = fakeredis.aioredis.FakeRedis(server=fakeredis.FakeServer(), decode_responses=True)
+async def test_delivery_recovery_evidence_expires_without_extending_staging_metadata(redis_client):
+    redis = redis_client
     job = ExportRequest(task_id="send-ttl", user_id=42, user_chat_id=42, chat_id=100)
     worker = ExportWorker()
     worker.control_redis = redis
@@ -108,7 +118,9 @@ async def test_delivery_recovery_evidence_expires_without_extending_staging_meta
         assert not await redis.exists(marker)
         await _payload.begin_delivery()
         assert await redis.get(marker) == job.task_id
-        assert 0 < await redis.pttl(metadata) <= await redis.pttl(marker) <= 7 * 24 * 60 * 60 * 1000
+        async with redis.pipeline(transaction=True) as pipe:
+            metadata_ms, marker_ms = await pipe.pttl(metadata).pttl(marker).execute()
+        assert 0 < metadata_ms <= marker_ms <= 7 * 24 * 60 * 60 * 1000
         return True
 
     worker.java_client.send_response.side_effect = accept_result
@@ -124,15 +136,14 @@ async def test_delivery_recovery_evidence_expires_without_extending_staging_meta
 @pytest.mark.parametrize("committed", [False, True], ids=["before-eval", "lost-eval-reply"])
 @pytest.mark.parametrize("restart", [False, True], ids=["live-retry", "restart"])
 async def test_confirmed_delivery_is_finalized_after_redis_recovers(
+    redis_client,
     tmp_path, monkeypatch, committed, restart,
 ):
     journal_path = tmp_path / "delivery-finalizations.db"
     monkeypatch.setattr("main.settings.CACHE_DB_PATH", str(tmp_path / "messages.db"))
     job = ExportRequest(task_id="confirmed-send", user_id=42, user_chat_id=42, chat_id=100)
     queue = QueueConsumer()
-    # fakeredis 2.21 predates the EOF probe in redis-py's RESP2 parser.
-    monkeypatch.setattr(fakeredis.aioredis.FakeReader, "at_eof", lambda _: False, raising=False)
-    redis = fakeredis.aioredis.FakeRedis(server=fakeredis.FakeServer(), decode_responses=True)
+    redis = redis_client
     queue.redis_client = redis
     worker = ExportWorker()
     worker._delivery_journal = DeliveryJournal(journal_path)
@@ -229,302 +240,416 @@ async def test_confirmed_delivery_is_finalized_after_redis_recovers(
 class TestQueueMessageReferencePersistence:
 
     @pytest.mark.asyncio
-    async def test_persist_tracker_message_stores_ref_and_expiry_tombstone_atomically(self):
+    async def test_persist_tracker_message_stores_ref_and_expiry_tombstone_atomically(self, redis_client):
+        from redis.asyncio import Redis
+        from java_client import JavaBotClient
+
         worker = ExportWorker()
-        worker.control_redis = MagicMock()
-        pipe = MagicMock()
-        pipe.execute = AsyncMock(return_value=[True, True])
-        worker.control_redis.pipeline.return_value = pipe
+        worker.control_redis = redis_client
         job = ExportRequest(task_id="persist_queue_ref", user_id=42, user_chat_id=123, chat_id=100)
-        tracker = MagicMock(message_id=77)
-
-        await worker._persist_tracker_message(job, tracker)
-
-        worker.control_redis.pipeline.assert_called_once_with(transaction=True)
-        assert pipe.set.call_args_list[0].args == (
-            "queue_msg:persist_queue_ref", "123:77"
-        )
-        assert pipe.set.call_args_list[0].kwargs == {"ex": 24 * 60 * 60, "nx": True}
-        assert pipe.set.call_args_list[1].args == (
-            "queue_msg_ref_state:persist_queue_ref", "stored"
-        )
-        assert pipe.set.call_args_list[1].kwargs["ex"] == 7 * 24 * 60 * 60
-        pipe.execute.assert_awaited_once()
+        client = JavaBotClient()
+        tracker = ProgressTracker(client, 123, job.task_id, progress_message_id=77)
+        observer = Redis(unix_socket_path=str(redis_client.socket_path), decode_responses=True)
+        try:
+            async with observer.monitor() as monitor:
+                assert await worker._persist_tracker_message(job, tracker)
+                commands = []
+                async with asyncio.timeout(3):
+                    while not commands or commands[-1].upper() != "EXEC":
+                        commands.append((await monitor.next_command())["command"])
+            assert [command.split()[0].upper() for command in commands] == ["MULTI", "SET", "SET", "GET", "EXEC"]
+            assert commands[1].split()[1:] == ["queue_msg:persist_queue_ref", "123:77", "EX", "86400", "NX"]
+            assert commands[2].split()[1:] == ["queue_msg_ref_state:persist_queue_ref", "stored", "EX", "604800"]
+            assert await redis_client.get("queue_msg:persist_queue_ref") == "123:77"
+            assert await redis_client.get("queue_msg_ref_state:persist_queue_ref") == "stored"
+            assert 86399 <= await redis_client.ttl("queue_msg:persist_queue_ref") <= 86400
+            assert 604799 <= await redis_client.ttl("queue_msg_ref_state:persist_queue_ref") <= 604800
+        finally:
+            await observer.aclose()
+            await client.aclose()
 
     @pytest.mark.asyncio
-    async def test_tracker_reference_storage_failure_is_best_effort(self):
+    async def test_tracker_reference_storage_failure_is_best_effort(self, redis_client):
+        from java_client import JavaBotClient
+
         worker = ExportWorker()
-        worker.control_redis = MagicMock()
-        pipe = MagicMock()
-        pipe.execute = AsyncMock(side_effect=RuntimeError("Redis unavailable"))
-        worker.control_redis.pipeline.return_value = pipe
+        worker.control_redis = redis_client
         job = ExportRequest(task_id="persist_queue_ref_failure", user_id=42,
                             user_chat_id=123, chat_id=100)
-
-        await worker._persist_tracker_message(job, MagicMock(message_id=77))
-
-        pipe.execute.assert_awaited_once()
+        client = JavaBotClient()
+        tracker = ProgressTracker(client, 123, job.task_id, progress_message_id=77)
+        try:
+            async with redis_client.disconnected():
+                with pytest.raises(RedisConnectionError):
+                    await redis_client.ping()
+                assert await worker._persist_tracker_message(job, tracker) is False
+            assert not await redis_client.exists("queue_msg:persist_queue_ref_failure",
+                                                 "queue_msg_ref_state:persist_queue_ref_failure")
+        finally:
+            await client.aclose()
 
 
 class TestCancellationSendBarrier:
 
-    @pytest.fixture
-    async def prepared_client(self, tmp_path):
-        from java_client import JavaBotClient
-        client = JavaBotClient()
-        client.bot_token = "test"
-        client.notify_empty_export = AsyncMock()
-        client._deliver_export = AsyncMock()
-        source = tmp_path / "source.json"
-        source.write_text("{}")
-        cleaned = tmp_path / "converted.txt"
-        cleaned.write_text("synthetic")
-        client._stream_to_temp_json = AsyncMock(return_value=str(source))
-        client._upload_file_to_java = AsyncMock(return_value=str(cleaned))
-        try:
-            yield client
-        finally:
-            await client.aclose()
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("count", [0, 1])
+    async def test_cancel_before_send_claim_finalizes_without_sending_result(self, redis_client, delivery, count):
+        client, requests = delivery
+        worker = ExportWorker()
+        worker.control_redis = redis_client
+        worker.queue_consumer = QueueConsumer()
+        worker.queue_consumer.redis_client = redis_client
+        worker.java_client = client
+        job = ExportRequest(task_id="cancel_before_send", user_id=42, user_chat_id=42,
+                            chat_id=100, limit=0)
+        await redis_client.rpush(worker.queue_consumer.queue_name, job.model_dump_json())
+        assert await worker.queue_consumer.get_job() == job
+        await redis_client.set(f"cancel_export:{job.task_id}", "1")
+        messages = [ExportedMessage(id=1, date="2025-01-01T00:00:00", text="message")] if count else []
+
+        assert await worker._send_completed_result(job, count, messages, {"title": "Chat"}) is False
+        assert await redis_client.exists(f"job:completed:{job.task_id}",
+                                         f"job:cancelled_event:{job.task_id}") == 2
+        assert not await redis_client.exists(f"job:delivery-started:{job.task_id}",
+                                             f"job:sending:{job.task_id}",
+                                             f"staging:meta:{job.task_id}")
+        assert not await redis_client.sismember("staging:jobs", job.task_id)
+        assert all(request.url.host != "api.telegram.org" for request in requests)
+        events = await redis_client.xrange(settings.STATS_STREAM_KEY)
+        assert [json.loads(fields["payload"])["type"] for _, fields in events] == ["export.cancelled"]
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize("count", [0, 1])
-    async def test_cancel_before_send_claim_finalizes_without_sending_result(self, prepared_client, count):
+    async def test_send_claim_failure_without_cancel_is_an_error(self, redis_client, delivery, count):
+        client, requests = delivery
         worker = ExportWorker()
-        worker.control_redis = AsyncMock()
-        worker.control_redis.eval = AsyncMock(return_value=0)
-        worker.java_client = prepared_client
-        worker._finalize_cancelled_job = AsyncMock()
-        worker.is_cancelled = AsyncMock(return_value=True)
-        worker.heartbeat = AsyncMock()
-        job = ExportRequest(
-            task_id="cancel_before_send", user_id=42, user_chat_id=42,
-            chat_id=100, limit=0,
-        )
-
-        result = await worker._send_completed_result(job, count, [], {"title": "Chat"})
-
-        assert result is False
-        worker._finalize_cancelled_job.assert_awaited_once_with(job)
-        worker.java_client.notify_empty_export.assert_not_awaited()
-        worker.java_client._deliver_export.assert_not_awaited()
-        eval_args = worker.control_redis.eval.await_args.args
-        assert eval_args[2:4] == (
-            f"cancel_export:{job.task_id}", f"job:sending:{job.task_id}"
-        )
-
-    @pytest.mark.asyncio
-    @pytest.mark.parametrize("count", [0, 1])
-    async def test_send_claim_failure_without_cancel_is_an_error(self, prepared_client, count):
-        worker = ExportWorker()
-        worker.control_redis = AsyncMock()
-        worker.control_redis.eval = AsyncMock(return_value=0)
-        worker.is_cancelled = AsyncMock(return_value=False)
-        worker.heartbeat = AsyncMock()
-        worker.java_client = prepared_client
+        worker.control_redis = redis_client
+        worker.java_client = client
         job = ExportRequest(task_id="send_claim_failed", user_id=42, user_chat_id=42, chat_id=100)
-
+        await redis_client.set(f"cancel_export:{job.task_id}", "1")
+        claimed = await worker._claim_result_send(job)
+        assert claimed is False
+        await redis_client.delete(f"cancel_export:{job.task_id}")
         with pytest.raises(RuntimeError, match="Could not claim result-send stage"):
-            await worker._send_completed_result(job, count, [], {"title": "Chat"})
-
-        worker.java_client.notify_empty_export.assert_not_awaited()
-        worker.java_client._deliver_export.assert_not_awaited()
+            await worker._begin_result_delivery(job, claimed)
+        assert not await redis_client.exists(f"job:sending:{job.task_id}",
+                                             f"job:delivery-started:{job.task_id}")
+        assert all(request.url.host != "api.telegram.org" for request in requests)
 
 
 class TestCancellationFinalizationDurability:
 
     @pytest.mark.asyncio
-    async def test_failed_redis_finalization_keeps_cancel_pending_without_event(self):
+    async def test_failed_redis_finalization_keeps_cancel_pending_without_event(self, redis_client):
         worker = ExportWorker()
-        worker.control_redis = AsyncMock()
-        worker.queue_consumer = AsyncMock()
-        worker.queue_consumer.mark_job_cancelled = AsyncMock(return_value=False)
-        worker.queue_consumer.is_job_cancelled = AsyncMock(return_value=False)
-        worker._cleanup_job = AsyncMock()
+        worker.control_redis = redis_client
+        worker.queue_consumer = QueueConsumer()
+        worker.queue_consumer.redis_client = redis_client
         job = ExportRequest(task_id="cancel_finalize_failure", user_id=42, chat_id=100)
+        await redis_client.rpush(worker.queue_consumer.queue_name, job.model_dump_json())
+        assert await worker.queue_consumer.get_job() == job
+        await redis_client.set(f"cancel_export:{job.task_id}", "1")
+        async with redis_client.disconnected():
+            with pytest.raises(RedisConnectionError):
+                await redis_client.ping()
+            assert await worker._finalize_cancelled_job(job) is False
+        assert worker._pending_cancel_finalizations == {job.task_id: job}
+        assert await redis_client.exists(f"cancel_export:{job.task_id}", f"staging:meta:{job.task_id}") == 2
+        assert await redis_client.sismember("staging:jobs", job.task_id)
+        assert not await redis_client.exists(f"job:completed:{job.task_id}",
+                                             f"job:failed:{job.task_id}",
+                                             f"job:cancelled_event:{job.task_id}")
+        assert await redis_client.xlen(settings.STATS_STREAM_KEY) == 0
 
-        result = await worker._finalize_cancelled_job(job)
 
-        assert result is False
-        worker.queue_consumer.mark_job_cancelled.assert_awaited_once_with(job.task_id, job.user_id)
-        worker.queue_consumer.is_job_cancelled.assert_awaited_once_with(job.task_id)
-        worker._cleanup_job.assert_not_awaited()
-        worker.control_redis.delete.assert_not_awaited()
+async def _redis_count(redis_client, key, timeout=0):
+    result = await redis_client.blpop(key, timeout=timeout)
+    return int(result[1]) if result is not None else None
 
 
 class TestCountCancellation:
 
     @pytest.mark.asyncio
-    async def test_completed_count_request_observes_late_cancel(self):
+    async def test_count_request_returns_after_redis_blocking_timeout(self, redis_client):
         worker = ExportWorker()
-        worker.is_cancelled = AsyncMock(return_value=True)
-        completed_count = asyncio.get_running_loop().create_future()
-        completed_count.set_result(9)
-        job = ExportRequest(task_id="count_done_cancelled", user_id=42, chat_id=100)
+        worker.control_redis = redis_client
+        job = ExportRequest(task_id="count_timeout", user_id=42, chat_id=100)
+        count = asyncio.create_task(_redis_count(redis_client, "count:timeout", timeout=1))
+        assert await worker._await_count_with_cancellation(job, count) is None
+        assert not await redis_client.exists("count:timeout")
 
+    @pytest.mark.asyncio
+    async def test_completed_count_request_observes_late_cancel(self, redis_client):
+        worker = ExportWorker()
+        worker.control_redis = redis_client
+        job = ExportRequest(task_id="count_done_cancelled", user_id=42, chat_id=100)
+        await redis_client.rpush("count:done", "9")
+        completed_count = asyncio.create_task(_redis_count(redis_client, "count:done"))
+        assert await completed_count == 9
+        await redis_client.set(f"cancel_export:{job.task_id}", "1")
         with pytest.raises(ExportCancelled):
             await worker._await_count_with_cancellation(job, completed_count)
 
     @pytest.mark.asyncio
-    async def test_count_request_wait_does_not_fake_progress(self):
+    async def test_count_request_wait_does_not_fake_progress(self, redis_client):
         worker = ExportWorker()
+        worker.control_redis = redis_client
         worker._CANCEL_POLL_INTERVAL_SECONDS = 0.001
-        worker.is_cancelled = AsyncMock(return_value=False)
-        worker.heartbeat = AsyncMock()
-        count_started = asyncio.Event()
-        release_count = asyncio.Event()
-
-        async def pending_count():
-            count_started.set()
-            await release_count.wait()
-            return 9
-
+        count = asyncio.create_task(_redis_count(redis_client, "count:heartbeat"))
         job = ExportRequest(task_id="count_heartbeat", user_id=42, chat_id=100)
-        request = asyncio.create_task(worker._await_count_with_cancellation(job, pending_count()))
-        await asyncio.wait_for(count_started.wait(), timeout=1)
-        release_count.set()
-
-        assert await request == 9
-        worker.heartbeat.assert_awaited_once_with(job.task_id, stage="count")
+        request = asyncio.create_task(worker._await_count_with_cancellation(job, count))
+        try:
+            async with asyncio.timeout(1):
+                while not any(cmd[:2] == ("GET", f"cancel_export:{job.task_id}")
+                              for cmd in redis_client.commands):
+                    await asyncio.sleep(0.001)
+            assert not count.done()
+            heartbeat_sets = [cmd for cmd in redis_client.commands
+                              if cmd[:2] == ("SET", RedisKeys.heartbeat(job.task_id))]
+            assert len(heartbeat_sets) == 1
+            await redis_client.rpush("count:heartbeat", "9")
+            assert await request == 9
+            assert len([cmd for cmd in redis_client.commands
+                        if cmd[:2] == ("SET", RedisKeys.heartbeat(job.task_id))]) == 1
+        finally:
+            request.cancel()
+            await asyncio.gather(request, return_exceptions=True)
 
     @pytest.mark.asyncio
-    async def test_cancelling_caller_cancels_pending_count_request(self):
+    async def test_cancelling_caller_cancels_pending_count_request(self, redis_client):
         worker = ExportWorker()
-        worker.is_cancelled = AsyncMock(return_value=False)
+        worker.control_redis = redis_client
         worker._CANCEL_POLL_INTERVAL_SECONDS = 0.001
         worker._CANCELLED_REQUEST_SHUTDOWN_TIMEOUT_SECONDS = 0.01
-        count_started = asyncio.Event()
-        count_stopped = asyncio.Event()
-
-        async def pending_count():
-            count_started.set()
-            try:
-                await asyncio.Event().wait()
-            finally:
-                count_stopped.set()
-
+        count = asyncio.create_task(asyncio.Queue().get())
         job = ExportRequest(task_id="count_caller_cancelled", user_id=42, chat_id=100)
-        request = asyncio.create_task(worker._await_count_with_cancellation(job, pending_count()))
-        await asyncio.wait_for(count_started.wait(), timeout=1)
+        request = asyncio.create_task(worker._await_count_with_cancellation(job, count))
+        async with asyncio.timeout(1):
+            while not any(cmd[:2] == ("GET", f"cancel_export:{job.task_id}")
+                          for cmd in redis_client.commands):
+                await asyncio.sleep(0.001)
         request.cancel()
         with pytest.raises(asyncio.CancelledError):
             await request
-
-        assert count_stopped.is_set()
+        assert count.cancelled()
 
     @pytest.mark.asyncio
-    async def test_result_send_keepalive_renews_marker_without_faking_progress(self):
+    async def test_result_send_keepalive_renews_marker_without_faking_progress(self, redis_client):
         worker = ExportWorker()
-        worker.control_redis = AsyncMock()
+        worker.control_redis = redis_client
         worker._SEND_HEARTBEAT_INTERVAL_SECONDS = 0.01
-        worker.heartbeat = AsyncMock()
-        keepalive = asyncio.create_task(worker._keep_result_send_claim_alive("export_send"))
+        task_id = "export_send"
+        marker = f"job:sending:{task_id}"
+        await redis_client.set(marker, task_id, ex=30)
+        keepalive = asyncio.create_task(worker._keep_result_send_claim_alive(task_id))
         try:
-            for _ in range(10):
-                if worker.control_redis.expire.await_count:
-                    break
-                await asyncio.sleep(0.01)
+            async with asyncio.timeout(1):
+                while await redis_client.ttl(marker) <= 30:
+                    await asyncio.sleep(0.01)
         finally:
             keepalive.cancel()
             await asyncio.gather(keepalive, return_exceptions=True)
-
-        assert call("job:sending:export_send", worker._SEND_MARKER_TTL_SECONDS) in worker.control_redis.expire.await_args_list
-        worker.heartbeat.assert_not_awaited()
+        assert await redis_client.get(marker) == task_id
+        assert worker._SEND_MARKER_TTL_SECONDS - 1 <= await redis_client.ttl(marker) <= worker._SEND_MARKER_TTL_SECONDS
+        assert not await redis_client.exists(RedisKeys.heartbeat(task_id))
 
     @pytest.mark.asyncio
-    async def test_process_job_finalizes_cancelled_empty_export_result(self):
+    async def test_process_job_dispatches_already_cancelled_job(self, redis_client, tmp_path):
+        from tests.worker_settings import worker_settings
+
         worker = ExportWorker()
+        worker.control_redis = redis_client
+        worker.queue_consumer = QueueConsumer()
+        worker.queue_consumer.redis_client = redis_client
+        job = ExportRequest(task_id="dispatcher_cancelled", user_id=42, chat_id=100)
+        await redis_client.rpush(worker.queue_consumer.queue_name, job.model_dump_json())
+        assert await worker.queue_consumer.get_job() == job
+        await redis_client.set(f"cancel_export:{job.task_id}", "1")
+        with worker_settings(EXPORT_TEMP_DIR=str(tmp_path)):
+            assert await worker.process_job(job) is True
+        assert await redis_client.exists(f"job:completed:{job.task_id}",
+                                         f"job:cancelled_event:{job.task_id}") == 2
+        assert not await redis_client.sismember("staging:jobs", job.task_id)
+        events = await redis_client.xrange(settings.STATS_STREAM_KEY)
+        assert [json.loads(fields["payload"])["type"] for _, fields in events] == ["export.cancelled"]
+
+    @pytest.mark.asyncio
+    async def test_process_job_finalizes_cancelled_empty_export_result(self, redis_client):
+        worker = ExportWorker()
+        worker.control_redis = redis_client
+        worker.queue_consumer = QueueConsumer()
+        worker.queue_consumer.redis_client = redis_client
         job = ExportRequest(task_id="cancelled_empty_result", user_id=42, chat_id=100)
-        worker._setup_processing = AsyncMock(return_value=False)
-        worker._verify_and_normalize_chat = AsyncMock(return_value=(True, job, {}, None))
-        worker._run_cache_aware_export = AsyncMock(return_value=None)
-        worker.is_cancelled = AsyncMock(return_value=True)
-        worker._finalize_cancelled_job = AsyncMock()
-        worker._cleanup_job = AsyncMock()
-
-        assert await worker.process_job(job) is True
-
-        worker._finalize_cancelled_job.assert_awaited_once_with(job)
-        worker._cleanup_job.assert_not_awaited()
-
-    @pytest.mark.asyncio
-    async def test_process_job_does_not_clean_up_cancelled_send_path_twice(self):
-        worker = ExportWorker()
-        job = ExportRequest(task_id="cancelled_send", user_id=42, chat_id=100)
-        worker._setup_processing = AsyncMock(return_value=False)
-        worker._verify_and_normalize_chat = AsyncMock(return_value=(True, job, {}, None))
-        worker._run_cache_aware_export = AsyncMock(return_value=(1, []))
-        worker._send_completed_result = AsyncMock(return_value=False)
-        worker._cleanup_job = AsyncMock()
-
-        assert await worker.process_job(job) is True
-
-        worker._send_completed_result.assert_awaited_once_with(job, 1, [], {})
-        worker._cleanup_job.assert_not_awaited()
+        await redis_client.rpush(worker.queue_consumer.queue_name, job.model_dump_json())
+        assert await worker.queue_consumer.get_job() == job
+        await redis_client.set(f"cancel_export:{job.task_id}", "1")
+        queue = asyncio.Queue()
+        await queue.put(None)
+        assert await worker._finish_export(job, await queue.get(), {}) is True
+        assert await redis_client.exists(f"job:completed:{job.task_id}",
+                                         f"job:cancelled_event:{job.task_id}") == 2
+        events = await redis_client.xrange(settings.STATS_STREAM_KEY)
+        assert [json.loads(fields["payload"])["type"] for _, fields in events] == ["export.cancelled"]
+        assert len([cmd for cmd in redis_client.commands
+                    if cmd == ("DEL", RedisKeys.heartbeat(job.task_id))]) == 1
 
     @pytest.mark.asyncio
-    async def test_cancel_interrupts_count_request(self):
+    async def test_process_job_does_not_clean_up_cancelled_send_path_twice(self, redis_client, delivery):
+        client, requests = delivery
         worker = ExportWorker()
+        worker.control_redis = redis_client
+        worker.queue_consumer = QueueConsumer()
+        worker.queue_consumer.redis_client = redis_client
+        worker.java_client = client
+        job = ExportRequest(task_id="cancelled_send", user_id=42, user_chat_id=42, chat_id=100)
+        await redis_client.rpush(worker.queue_consumer.queue_name, job.model_dump_json())
+        assert await worker.queue_consumer.get_job() == job
+        await redis_client.set(f"cancel_export:{job.task_id}", "1")
+        messages = [ExportedMessage(id=1, date="2025-01-01T00:00:00", text="message")]
+        queue = asyncio.Queue()
+        await queue.put((1, messages))
+        assert await worker._finish_export(job, await queue.get(), {"title": "Chat"}) is True
+        assert await redis_client.exists(f"job:completed:{job.task_id}",
+                                         f"job:cancelled_event:{job.task_id}") == 2
+        events = await redis_client.xrange(settings.STATS_STREAM_KEY)
+        assert [json.loads(fields["payload"])["type"] for _, fields in events] == ["export.cancelled"]
+        assert len([cmd for cmd in redis_client.commands
+                    if cmd == ("DEL", RedisKeys.heartbeat(job.task_id))]) == 1
+        assert all(request.url.host != "api.telegram.org" for request in requests)
+
+    @pytest.mark.asyncio
+    async def test_cancel_interrupts_count_request(self, redis_client):
+        worker = ExportWorker()
+        worker.control_redis = redis_client
         worker._CANCEL_POLL_INTERVAL_SECONDS = 0.001
         worker._CANCELLED_REQUEST_SHUTDOWN_TIMEOUT_SECONDS = 0.01
-        count_started = asyncio.Event()
-        worker.is_cancelled = AsyncMock(side_effect=[False, True])
-
-        async def stalled_count():
-            count_started.set()
-            await asyncio.Event().wait()
-
+        count = asyncio.create_task(asyncio.Queue().get())
         job = ExportRequest(task_id="count_cancel", user_id=42, chat_id=100)
+        request = asyncio.create_task(worker._await_count_with_cancellation(job, count))
+        async with asyncio.timeout(1):
+            while not any(cmd[:2] == ("GET", f"cancel_export:{job.task_id}")
+                          for cmd in redis_client.commands):
+                await asyncio.sleep(0.001)
+        assert not count.done()
+        await redis_client.set(f"cancel_export:{job.task_id}", "1")
         with pytest.raises(ExportCancelled):
-            await worker._await_count_with_cancellation(job, stalled_count())
-
-        assert count_started.is_set()
+            await request
+        assert count.cancelled()
 
     @pytest.mark.asyncio
-    async def test_uncooperative_count_defers_terminal_cancellation_until_stopped(self):
+    async def test_uncooperative_count_defers_terminal_cancellation_until_stopped(self, redis_client):
+        import sys
+        from main import _ExportCancellationDeferred
+
         worker = ExportWorker()
+        worker.control_redis = redis_client
+        worker.queue_consumer = QueueConsumer()
+        worker.queue_consumer.redis_client = redis_client
         worker._CANCEL_POLL_INTERVAL_SECONDS = 0.001
-        worker._CANCELLED_REQUEST_SHUTDOWN_TIMEOUT_SECONDS = 0.001
-        worker._finalize_cancelled_job = AsyncMock()
-        worker.is_cancelled = AsyncMock(side_effect=[False, True])
-        cancel_seen = asyncio.Event()
-        allow_stop = asyncio.Event()
-        count_stopped = asyncio.Event()
-
-        async def uncooperative_count():
-            try:
-                await asyncio.Event().wait()
-            except asyncio.CancelledError:
-                cancel_seen.set()
-                await allow_stop.wait()
-                raise
-            finally:
-                count_stopped.set()
-
+        worker._CANCELLED_REQUEST_SHUTDOWN_TIMEOUT_SECONDS = 0.01
         job = ExportRequest(task_id="count_deferred", user_id=42, chat_id=100)
-        from main import _ExportCancellationDeferred
+        await redis_client.rpush(worker.queue_consumer.queue_name, job.model_dump_json())
+        assert await worker.queue_consumer.get_job() == job
+        process = await asyncio.create_subprocess_exec(
+            sys.executable, "-c", "import sys; sys.stdin.buffer.read()",
+            stdin=asyncio.subprocess.PIPE,
+        )
 
-        with pytest.raises(_ExportCancellationDeferred):
-            await worker._await_count_with_cancellation(job, uncooperative_count())
+        async def wait_for_process():
+            try:
+                await process.wait()
+            finally:
+                await asyncio.shield(process.wait())
 
-        assert cancel_seen.is_set()
-        assert not count_stopped.is_set()
-        worker._finalize_cancelled_job.assert_not_awaited()
+        count = asyncio.create_task(wait_for_process())
+        request = asyncio.create_task(worker._await_count_with_cancellation(job, count))
+        try:
+            async with asyncio.timeout(2):
+                while not any(cmd[:2] == ("GET", f"cancel_export:{job.task_id}")
+                              for cmd in redis_client.commands):
+                    await asyncio.sleep(0.001)
+            await redis_client.set(f"cancel_export:{job.task_id}", "1")
+            with pytest.raises(_ExportCancellationDeferred):
+                await request
+            assert not count.done()
+            assert process.returncode is None
+            assert await redis_client.sismember("staging:jobs", job.task_id)
+            assert await redis_client.exists(f"staging:meta:{job.task_id}")
+            assert not await redis_client.exists(f"job:completed:{job.task_id}",
+                                                 f"job:cancelled_event:{job.task_id}")
+            assert len(worker._deferred_cancellations) == 1
 
-        allow_stop.set()
-        await asyncio.gather(*tuple(worker._deferred_cancellations))
-        assert count_stopped.is_set()
-        worker._finalize_cancelled_job.assert_awaited_once_with(job)
+            process.stdin.close()
+            await asyncio.wait_for(asyncio.gather(*tuple(worker._deferred_cancellations)), 2)
+            assert count.cancelled()
+            assert process.returncode == 0
+            assert await redis_client.exists(f"job:completed:{job.task_id}",
+                                             f"job:cancelled_event:{job.task_id}") == 2
+            assert not await redis_client.exists(f"staging:meta:{job.task_id}")
+            assert not await redis_client.sismember("staging:jobs", job.task_id)
+        finally:
+            if process.returncode is None:
+                process.kill()
+                await process.wait()
+            request.cancel()
+            await asyncio.gather(request, count, *tuple(worker._deferred_cancellations),
+                                 return_exceptions=True)
 
     @pytest.mark.asyncio
-    async def test_process_job_returns_while_deferred_count_finalizes(self):
-        worker = ExportWorker()
-        job = ExportRequest(task_id="count_deferred", user_id=42, chat_id=100)
-        worker._setup_processing = AsyncMock(return_value=False)
-        worker._verify_and_normalize_chat = AsyncMock(return_value=(True, job, {}, None))
-        from main import _ExportCancellationDeferred
-        worker._run_cache_aware_export = AsyncMock(side_effect=_ExportCancellationDeferred())
+    async def test_process_job_returns_while_deferred_count_finalizes(self, redis_client):
+        import sys
+        from main import _DEFERRED_EXPORT
 
-        assert await worker.process_job(job) is True
+        worker = ExportWorker()
+        worker.control_redis = redis_client
+        worker.queue_consumer = QueueConsumer()
+        worker.queue_consumer.redis_client = redis_client
+        worker._CANCEL_POLL_INTERVAL_SECONDS = 0.001
+        worker._CANCELLED_REQUEST_SHUTDOWN_TIMEOUT_SECONDS = 0.01
+        job = ExportRequest(task_id="count_deferred_phase", user_id=42, chat_id=100)
+        await redis_client.rpush(worker.queue_consumer.queue_name, job.model_dump_json())
+        assert await worker.queue_consumer.get_job() == job
+        process = await asyncio.create_subprocess_exec(
+            sys.executable, "-c", "import sys; sys.stdin.buffer.read()",
+            stdin=asyncio.subprocess.PIPE,
+        )
+
+        async def wait_for_process():
+            try:
+                await process.wait()
+            finally:
+                await asyncio.shield(process.wait())
+
+        count = asyncio.create_task(wait_for_process())
+        request = asyncio.create_task(worker._resolve_export(
+            job, worker._await_count_with_cancellation(job, count),
+        ))
+        try:
+            async with asyncio.timeout(2):
+                while not any(cmd[:2] == ("GET", f"cancel_export:{job.task_id}")
+                              for cmd in redis_client.commands):
+                    await asyncio.sleep(0.001)
+            await redis_client.set(f"cancel_export:{job.task_id}", "1")
+            assert await asyncio.wait_for(request, 2) is _DEFERRED_EXPORT
+            assert process.returncode is None
+            assert not count.done()
+            assert await redis_client.sismember("staging:jobs", job.task_id)
+            assert not await redis_client.exists(f"job:cancelled_event:{job.task_id}")
+            assert len(worker._deferred_cancellations) == 1
+            process.stdin.close()
+            await asyncio.wait_for(asyncio.gather(*tuple(worker._deferred_cancellations)), 2)
+            assert count.cancelled()
+            assert process.returncode == 0
+            assert await redis_client.exists(f"job:completed:{job.task_id}",
+                                             f"job:cancelled_event:{job.task_id}") == 2
+            assert not await redis_client.sismember("staging:jobs", job.task_id)
+        finally:
+            if process.returncode is None:
+                process.kill()
+                await process.wait()
+            request.cancel()
+            await asyncio.gather(request, count, *tuple(worker._deferred_cancellations),
+                                 return_exceptions=True)
 
 class TestExportWorkerInitialization:
 
@@ -628,21 +753,10 @@ async def test_limit_or_offset_bypasses_cached_full_history_route():
     worker._fetch_all_messages.assert_awaited_once_with(job, None)
 
 
-def test_cgroup_memory_reader_uses_container_usage_and_limit(monkeypatch):
-    from pathlib import Path
-
-    values = {
-        Path("/sys/fs/cgroup/memory.current"): "524288000",
-        Path("/sys/fs/cgroup/memory.max"): "1073741824",
-    }
-
-    def fake_read_text(path, encoding=None):
-        if path not in values:
-            raise FileNotFoundError(path)
-        return values[path]
-
-    monkeypatch.setattr(Path, "read_text", fake_read_text)
-    assert ExportWorker._read_cgroup_memory() == (524288000, 1073741824)
+def test_cgroup_memory_reader_uses_container_usage_and_limit(tmp_path):
+    (tmp_path / "memory.current").write_text("524288000", encoding="ascii")
+    (tmp_path / "memory.max").write_text("1073741824", encoding="ascii")
+    assert ExportWorker._read_cgroup_memory(tmp_path) == (524288000, 1073741824)
 
 
 @pytest.mark.asyncio
@@ -718,8 +832,7 @@ async def test_session_invalid_worker_idles_without_polling_queue(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_jsonl_iterator_exhaustion_invalid_payload_and_unlink_error(tmp_path, monkeypatch):
-    from pathlib import Path
+async def test_jsonl_iterator_exhaustion_invalid_payload_and_unlink_error(tmp_path, caplog):
     from main import _JsonlMessageIterator
 
     valid_path = tmp_path / "valid.jsonl"
@@ -741,45 +854,30 @@ async def test_jsonl_iterator_exhaustion_invalid_payload_and_unlink_error(tmp_pa
     assert not invalid_path.exists()
 
     unlink_path = tmp_path / "unlink.jsonl"
-    unlink_path.write_text("", encoding="utf-8")
+    unlink_path.mkdir()
     unlink = _JsonlMessageIterator(unlink_path)
-    original_unlink = Path.unlink
-
-    def fail_one_unlink(path, *args, **kwargs):
-        if path == unlink_path:
-            raise OSError("read-only spool")
-        return original_unlink(path, *args, **kwargs)
-
-    monkeypatch.setattr(Path, "unlink", fail_one_unlink)
-    await unlink.aclose()  # cleanup errors are logged and swallowed
+    await unlink.aclose()  # unlinking a directory raises a real filesystem error
     assert unlink._closed is True
-    monkeypatch.setattr(Path, "unlink", original_unlink)
-    unlink_path.unlink()
+    assert unlink_path.is_dir()
+    assert "Could not remove export spool" in caplog.text
+    unlink_path.rmdir()
 
 
 @pytest.mark.asyncio
-async def test_cgroup_memory_reader_falls_through_unlimited_and_invalid_cgroups(monkeypatch):
-    from pathlib import Path
-    from main import ExportWorker
-
-    values = {
-        Path("/sys/fs/cgroup/memory.current"): "100",
-        Path("/sys/fs/cgroup/memory.max"): "max",
-        Path("/sys/fs/cgroup/memory/memory.usage_in_bytes"): "100",
-        Path("/sys/fs/cgroup/memory/memory.limit_in_bytes"): str(1 << 62),
-    }
-
-    def fake_read(path, encoding=None):
-        if path not in values:
-            raise OSError("missing cgroup file")
-        return values[path]
-
-    monkeypatch.setattr(Path, "read_text", fake_read)
-    assert ExportWorker._read_cgroup_memory() is None
-    values[Path("/sys/fs/cgroup/memory/memory.limit_in_bytes")] = "2048"
-    assert ExportWorker._read_cgroup_memory() == (100, 2048)
-    values[Path("/sys/fs/cgroup/memory/memory.usage_in_bytes")] = "-1"
-    assert ExportWorker._read_cgroup_memory() is None
+async def test_cgroup_memory_reader_falls_through_unlimited_and_invalid_cgroups(tmp_path):
+    (tmp_path / "memory.current").write_text("100", encoding="ascii")
+    (tmp_path / "memory.max").write_text("max", encoding="ascii")
+    v1 = tmp_path / "memory"
+    v1.mkdir()
+    usage = v1 / "memory.usage_in_bytes"
+    limit = v1 / "memory.limit_in_bytes"
+    usage.write_text("100", encoding="ascii")
+    limit.write_text(str(1 << 62), encoding="ascii")
+    assert ExportWorker._read_cgroup_memory(tmp_path) is None
+    limit.write_text("2048", encoding="ascii")
+    assert ExportWorker._read_cgroup_memory(tmp_path) == (100, 2048)
+    usage.write_text("-1", encoding="ascii")
+    assert ExportWorker._read_cgroup_memory(tmp_path) is None
 
 
 def test_log_memory_usage_cgroup_host_fallback_and_psutil_error(caplog, monkeypatch):
@@ -804,77 +902,100 @@ def test_log_memory_usage_cgroup_host_fallback_and_psutil_error(caplog, monkeypa
 
 
 @pytest.mark.asyncio
-async def test_scheduled_export_skips_card_wait_but_recovers_saved_reference():
+async def test_scheduled_export_skips_card_wait_but_recovers_saved_reference(redis_client, caplog):
     worker = ExportWorker()
     job = ExportRequest(task_id="sub_123", source="subscription", subscription_id=7,
                         user_id=42, user_chat_id=42, chat_id=100)
-    worker.control_redis = AsyncMock()
-    worker.control_redis.get.side_effect = [None, "42:73", RuntimeError("offline"), "42:75"]
-    with patch("main.asyncio.sleep", new=AsyncMock()) as sleep:
-        assert await worker._get_queue_message_id(job) is None
-        sleep.assert_not_awaited()
-        assert await worker._get_queue_message_id(job) == 73
-        assert await worker._get_queue_message_id(job) == 75
-        sleep.assert_awaited_once_with(0.1)
+    worker.control_redis = redis_client
+    redis_client.commands.clear()
+    assert await worker._get_queue_message_id(job) is None
+    assert [cmd for cmd in redis_client.commands if cmd[0] == "GET"] == [("GET", "queue_msg:sub_123")]
+    await redis_client.set("queue_msg:sub_123", "42:73")
+    assert await worker._get_queue_message_id(job) == 73
+    await redis_client.set("queue_msg:sub_123", "42:75")
+    redis_client.commands.clear()
+    caplog.set_level("DEBUG", logger="main")
+    caplog.clear()
+    async with redis_client.disconnected():
+        pending = asyncio.create_task(worker._get_queue_message_id(job))
+        async with asyncio.timeout(2):
+            while not any("Не удалось прочитать queue_msg" in record.message for record in caplog.records):
+                await asyncio.sleep(0)
+    assert await pending == 75
+    assert len([cmd for cmd in redis_client.commands if cmd[0] == "GET"]) >= 2
 
 
 @pytest.mark.asyncio
-async def test_queue_message_reference_retries_and_fail_closed(monkeypatch):
+async def test_queue_message_reference_retries_and_fail_closed(redis_client, caplog):
     worker = ExportWorker()
     job = ExportRequest(task_id="queue-ref", user_id=42, user_chat_id=42, chat_id=100)
     assert await worker._get_queue_message_id(job) is None
-
-    redis = AsyncMock()
-    worker.control_redis = redis
-    redis.get.return_value = "999:7"
+    worker.control_redis = redis_client
+    await redis_client.set("queue_msg:queue-ref", "999:7")
     assert await worker._get_queue_message_id(job) is None
-    redis.get.return_value = "bad-format"
+    await redis_client.set("queue_msg:queue-ref", "bad-format")
     assert await worker._get_queue_message_id(job) is None
-
-    redis.get.side_effect = [RuntimeError("transient"), "42:73"]
-    with patch("main.asyncio.sleep", new=AsyncMock()) as sleep:
-        assert await worker._get_queue_message_id(job) == 73
-    sleep.assert_awaited_once_with(0.1)
-
-    redis.get.side_effect = RuntimeError("offline")
-    with patch("main.asyncio.sleep", new=AsyncMock()) as sleep:
+    await redis_client.set("queue_msg:queue-ref", "42:73")
+    redis_client.commands.clear()
+    caplog.set_level("DEBUG", logger="main")
+    caplog.clear()
+    async with redis_client.disconnected():
+        pending = asyncio.create_task(worker._get_queue_message_id(job))
+        async with asyncio.timeout(2):
+            while not any("Не удалось прочитать queue_msg" in record.message for record in caplog.records):
+                await asyncio.sleep(0)
+    assert await pending == 73
+    assert len([cmd for cmd in redis_client.commands if cmd[0] == "GET"]) >= 2
+    redis_client.commands.clear()
+    async with redis_client.disconnected():
+        started = time.monotonic()
         assert await worker._get_queue_message_id(job) is None
-    assert redis.get.await_count >= 10
-    assert sleep.await_count == 9
+        assert time.monotonic() - started >= 0.85
+    assert len([cmd for cmd in redis_client.commands if cmd[0] == "GET"]) == 10
 
 
 @pytest.mark.asyncio
-async def test_persist_tracker_message_guards_and_swallows_pipeline_error():
-    worker = ExportWorker()
-    await worker._persist_tracker_message(
-        ExportRequest(task_id="no-redis", user_id=1, chat_id=1), MagicMock(message_id=3)
-    )
+async def test_persist_tracker_message_guards_and_swallows_pipeline_error(redis_client):
+    from java_client import JavaBotClient
 
-    worker.control_redis = AsyncMock()
-    pipe = MagicMock()
-    pipe.execute = AsyncMock(side_effect=RuntimeError("offline"))
-    worker.control_redis.pipeline = MagicMock(return_value=pipe)
-    job = ExportRequest(task_id="persist-fail", user_id=1, user_chat_id=2, chat_id=3)
-    await worker._persist_tracker_message(job, MagicMock(message_id=123))
-    worker.control_redis.pipeline.return_value.execute.assert_awaited_once()
+    worker = ExportWorker()
+    client = JavaBotClient()
+    tracker = ProgressTracker(client, 2, "persist-fail", progress_message_id=123)
+    try:
+        assert not await worker._persist_tracker_message(
+            ExportRequest(task_id="no-redis", user_id=1, chat_id=1), tracker
+        )
+        worker.control_redis = redis_client
+        job = ExportRequest(task_id="persist-fail", user_id=1, user_chat_id=2, chat_id=3)
+        async with redis_client.disconnected():
+            with pytest.raises(RedisConnectionError):
+                await redis_client.ping()
+            assert not await worker._persist_tracker_message(job, tracker)
+        assert not await redis_client.exists("queue_msg:persist-fail", "queue_msg_ref_state:persist-fail")
+    finally:
+        await client.aclose()
 
 
 @pytest.mark.asyncio
-async def test_setup_processing_renews_user_lease_and_finalizes_cancellation():
+async def test_setup_processing_renews_user_lease_and_finalizes_cancellation(redis_client):
     worker = ExportWorker()
-    worker.queue_consumer = AsyncMock()
-    worker.set_active_processing_job = AsyncMock()
-    worker.heartbeat = AsyncMock()
-    worker.is_cancelled = AsyncMock(return_value=False)
+    worker.control_redis = redis_client
+    worker.queue_consumer = QueueConsumer()
+    worker.queue_consumer.redis_client = redis_client
     job = ExportRequest(task_id="lease-user", user_id=42, chat_id=100)
+    await redis_client.rpush(worker.queue_consumer.queue_name, job.model_dump_json())
+    assert await worker.queue_consumer.get_job() == job
     assert await worker._setup_processing(job) is False
-    worker.set_active_processing_job.assert_awaited_once_with(job.task_id)
-    worker.heartbeat.assert_awaited_once_with(job.task_id, stage="start")
+    assert await redis_client.get("active_processing_job") == job.task_id
+    assert await redis_client.get("active_export:42") == job.task_id
+    assert await redis_client.exists("job:processing:lease-user", "worker:heartbeat:lease-user") == 2
+    assert json.loads(await redis_client.get("worker:heartbeat:lease-user"))["stage"] == "start"
 
-    worker.is_cancelled = AsyncMock(return_value=True)
-    worker._finalize_cancelled_job = AsyncMock(return_value=True)
+    await redis_client.set("cancel_export:lease-user", "1")
     assert await worker._setup_processing(job) is True
-    worker._finalize_cancelled_job.assert_awaited_once_with(job)
+    assert await redis_client.exists("job:completed:lease-user", "job:cancelled_event:lease-user") == 2
+    assert not await redis_client.exists("job:failed:lease-user", "staging:meta:lease-user")
+    assert not await redis_client.sismember("staging:jobs", job.task_id)
 
 
 @pytest.mark.asyncio
@@ -921,131 +1042,194 @@ async def test_covers_history_fast_paths_and_error_fallback():
 
 
 @pytest.mark.asyncio
-async def test_commit_and_journal_failure_paths_are_best_effort():
+async def test_commit_and_journal_failure_paths_are_best_effort(tmp_path, redis_client, caplog):
     worker = ExportWorker()
     job = ExportRequest(task_id="commit-fail", user_id=1, chat_id=2)
-    worker._delivery_journal = MagicMock()
-    worker._delivery_journal.store.side_effect = OSError("disk full")
+    journal_path = tmp_path / "deliveries.db"
+    worker._delivery_journal = DeliveryJournal(journal_path)
+    journal_path.unlink()
+    journal_path.mkdir()  # SQLite cannot open a directory as a database.
+    worker.queue_consumer = QueueConsumer()
+    worker.queue_consumer.redis_client = redis_client
+    payload = job.model_dump_json()
+    await redis_client.rpush(worker.queue_consumer.staging_name, payload)
+    await redis_client.sadd("staging:jobs", job.task_id)
+    await redis_client.set(f"staging:meta:{job.task_id}", json.dumps({
+        "queue": worker.queue_consumer.staging_name, "payload": payload,
+    }))
+
     receipt = await worker._remember_confirmed_delivery(job, 4, 99)
     assert receipt["messages_count"] == 4
-    assert job.task_id in worker._pending_deliveries
+    assert receipt["bytes_count"] == 99
+    assert worker._pending_deliveries[job.task_id] == receipt
+    assert "Could not persist terminal result commit-fail locally" in caplog.text
 
-    worker.queue_consumer = AsyncMock()
-    worker.queue_consumer.mark_job_completed.side_effect = RuntimeError("redis down")
-    assert await worker._commit_confirmed_delivery(job, receipt) is False
-    assert job.task_id in worker._pending_deliveries
+    async with redis_client.disconnected():
+        assert await worker._commit_confirmed_delivery(job, receipt) is False
+    assert worker._pending_deliveries[job.task_id] == receipt
+    assert await redis_client.lrange(worker.queue_consumer.staging_name, 0, -1) == [payload]
+    assert await redis_client.sismember("staging:jobs", job.task_id)
+    assert await redis_client.exists(f"staging:meta:{job.task_id}")
+    assert not await redis_client.exists(f"job:completed:{job.task_id}")
+    assert "Terminal result commit-fail is awaiting Redis finalization" in caplog.text
 
 
 @pytest.mark.asyncio
-async def test_recovery_review_scan_skips_invalid_ambiguous_and_already_notified_records():
+async def test_recovery_review_scan_skips_invalid_ambiguous_and_already_notified_records(redis_client):
+    from java_client import JavaBotClient
+
     worker = ExportWorker()
-    worker._review_scan_offset = 0
+    worker.control_redis = redis_client
+    worker.queue_consumer = QueueConsumer()
+    worker.queue_consumer.redis_client = redis_client
+    worker.java_client = JavaBotClient()
     job = ExportRequest(task_id="review-done", user_id=42, user_chat_id=42, chat_id=100)
     records = [
         "not-json",
         json.dumps({"reason": "delivery_may_have_started", "payload": job.model_dump_json()}),
         json.dumps({"reason": "max_recovery_attempts_exceeded", "payload": job.model_dump_json()}),
     ]
-    redis = AsyncMock()
-    redis.lrange.return_value = records
-    redis.get.return_value = "1"
-    worker.queue_consumer = AsyncMock()
-    worker.queue_consumer.queue_name = "telegram_export"
-    worker.queue_consumer.redis_client = redis
-    worker.java_client = AsyncMock()
-
-    await worker._notify_recovery_review_failures()
-
-    assert worker._review_scan_offset == 0
-    redis.get.assert_awaited_once_with(f"recovery:review:notified:{job.task_id}")
-    worker.queue_consumer.mark_job_failed.assert_not_awaited()
-    worker.java_client.notify_user_failure.assert_not_awaited()
-
+    review = f"recovery:review:meta:{worker.queue_consumer.queue_name}_recovery_review"
+    await redis_client.rpush(review, *records)
+    await redis_client.set(f"recovery:review:notified:{job.task_id}", "1")
+    await redis_client.set(f"recovery:review:blocked:{job.task_id}", "1")
+    try:
+        await worker._notify_recovery_review_failures()
+        assert worker._review_scan_offset == 0
+        assert await redis_client.get(f"recovery:review:notified:{job.task_id}") == "1"
+        assert not await redis_client.exists(f"job:failed:{job.task_id}")
+        assert await redis_client.xlen(settings.STATS_STREAM_KEY) == 0
+        assert not await redis_client.exists(f"failure_notice_pending:{job.task_id}")
+    finally:
+        await worker.java_client.aclose()
 
 @pytest.mark.asyncio
-async def test_recovery_review_scan_notifies_without_chat_and_advances_offset():
+async def test_recovery_review_scan_notifies_without_chat_and_advances_offset(redis_client):
+    from java_client import JavaBotClient
+
     worker = ExportWorker()
-    worker._review_scan_offset = 0
+    worker.control_redis = redis_client
+    worker.queue_consumer = QueueConsumer()
+    worker.queue_consumer.redis_client = redis_client
+    worker.java_client = JavaBotClient()
     job = ExportRequest(task_id="review-no-chat", user_id=42, chat_id=100)
-    payload = json.dumps({
-        "reason": "max_recovery_attempts_exceeded", "payload": job.model_dump_json(),
-    })
-    redis = AsyncMock()
-    redis.lrange.return_value = [payload] * 100
-    redis.get.side_effect = [None] + ["1"] * 99
-    worker.queue_consumer = AsyncMock()
-    worker.queue_consumer.queue_name = "telegram_export"
-    worker.queue_consumer.redis_client = redis
-    worker._cleanup_job = AsyncMock()
-    worker.java_client = AsyncMock()
+    payload = json.dumps({"reason": "max_recovery_attempts_exceeded", "payload": job.model_dump_json()})
+    review = f"recovery:review:meta:{worker.queue_consumer.queue_name}_recovery_review"
+    await redis_client.rpush(review, *([payload] * 100))
+    await redis_client.set(f"recovery:review:blocked:{job.task_id}", "1")
+    await redis_client.set(RedisKeys.active_export(job.user_id), job.task_id)
+    try:
+        await worker._notify_recovery_review_failures()
+        assert worker._review_scan_offset == 100
+        assert await redis_client.get(f"recovery:review:notified:{job.task_id}") == "1"
+        assert await redis_client.exists(f"job:failed:{job.task_id}")
+        assert not await redis_client.exists(RedisKeys.active_export(job.user_id))
+        events = await redis_client.xrange(settings.STATS_STREAM_KEY)
+        assert len(events) == 1
+        event = json.loads(events[0][1]["payload"])
+        assert event["type"] == "export.failed"
+        assert event["task_id"] == job.task_id
+        assert not await redis_client.exists(f"failure_notice_pending:{job.task_id}")
+    finally:
+        await worker.java_client.aclose()
 
-    await worker._notify_recovery_review_failures()
-
-    assert worker._review_scan_offset == 100
-    worker.queue_consumer.mark_job_failed.assert_awaited_once()
-    worker._cleanup_job.assert_awaited_once_with(job)
-    worker.java_client.notify_user_failure.assert_not_awaited()
-    assert redis.set.await_count == 1
+async def _wait_for_recovery_sleep(redis_client, task):
+    async with asyncio.timeout(2):
+        while not any(cmd[0] == "LRANGE" for cmd in redis_client.commands):
+            await asyncio.sleep(0.001)
+        while task.get_coro().cr_await is None or getattr(
+            task.get_coro().cr_await, "cr_code", None) is not asyncio.sleep.__code__:
+            await asyncio.sleep(0.001)
 
 
 @pytest.mark.asyncio
-async def test_recovery_review_scan_redis_failure_returns_and_loop_sleeps(monkeypatch):
+async def test_recovery_review_scan_redis_failure_returns_and_loop_sleeps(redis_client, caplog):
+    from java_client import JavaBotClient
+
     worker = ExportWorker()
     worker.running = True
-    worker.queue_consumer = AsyncMock()
-    worker.queue_consumer.queue_name = "telegram_export"
-    worker.queue_consumer.redis_client.lrange.side_effect = RuntimeError("redis down")
-    worker.java_client = AsyncMock()
-    await worker._notify_recovery_review_failures()
-    worker.queue_consumer.redis_client.lrange.assert_awaited_once()
+    worker.queue_consumer = QueueConsumer()
+    worker.queue_consumer.redis_client = redis_client
+    worker.java_client = JavaBotClient()
+    review = f"recovery:review:meta:{worker.queue_consumer.queue_name}_recovery_review"
+    try:
+        async with redis_client.disconnected():
+            redis_client.commands.clear()
+            await worker._notify_recovery_review_failures()
+            assert [cmd for cmd in redis_client.commands if cmd[0] == "LRANGE"] == [
+                ("LRANGE", review, 0, 99),
+            ]
+            assert "Could not read recovery review records" in caplog.text
 
-    worker._notify_recovery_review_failures = AsyncMock(side_effect=lambda: setattr(worker, "running", False))
-
-    async def stop_after_sleep(seconds):
-        assert seconds == 60
-        worker.running = False
-
-    monkeypatch.setattr("main.asyncio.sleep", stop_after_sleep)
-    await worker._review_recovery_queue()
-    worker._notify_recovery_review_failures.assert_awaited_once()
+            redis_client.commands.clear()
+            task = asyncio.create_task(worker._review_recovery_queue())
+            try:
+                await _wait_for_recovery_sleep(redis_client, task)
+                sleep = task.get_coro().cr_await
+                assert sleep.cr_frame.f_locals["delay"] == 60
+                assert len([cmd for cmd in redis_client.commands if cmd[0] == "LRANGE"]) == 1
+            finally:
+                task.cancel()
+                await asyncio.gather(task, return_exceptions=True)
+    finally:
+        await worker.java_client.aclose()
 
 
 @pytest.mark.asyncio
-async def test_liveness_and_waiting_lease_background_loops(tmp_path, monkeypatch):
+async def test_liveness_and_waiting_lease_background_loops(tmp_path, redis_client, caplog):
     worker = ExportWorker()
-    marker = tmp_path / "liveness"
-    worker._LIVENESS_FILE = marker
+    worker.control_redis = redis_client
+    worker.queue_consumer = QueueConsumer()
+    worker.queue_consumer.redis_client = redis_client
+    worker._LIVENESS_FILE = tmp_path / "liveness"
     worker.running = True
     worker.session_invalid = False
+    liveness = asyncio.create_task(publish_liveness(worker))
+    try:
+        async with asyncio.timeout(2):
+            while not worker._LIVENESS_FILE.exists():
+                await asyncio.sleep(0.001)
+        assert worker._LIVENESS_FILE.exists()
+    finally:
+        liveness.cancel()
+        await asyncio.gather(liveness, return_exceptions=True)
 
-    async def stop_after_tick(seconds):
-        assert seconds == 10
-        worker.running = False
-
-    monkeypatch.setattr("main.asyncio.sleep", stop_after_tick)
-    await worker._publish_liveness()
-    assert marker.exists()
-
-    worker.running = True
     worker.session_invalid = True
-    worker.control_redis = AsyncMock()
-    worker.control_redis.info.return_value = {"used_memory": 123, "maxmemory": 1024}
-    await worker._publish_liveness()
-    assert not marker.exists()
-    worker.control_redis.set.assert_awaited_once_with("worker:session_invalid", "1", ex=60)
+    liveness = asyncio.create_task(publish_liveness(worker))
+    try:
+        async with asyncio.timeout(2):
+            while await redis_client.get("worker:session_invalid") != "1":
+                await asyncio.sleep(0.001)
+        assert not worker._LIVENESS_FILE.exists()
+        assert 58 <= await redis_client.ttl("worker:session_invalid") <= 60
+    finally:
+        liveness.cancel()
+        await asyncio.gather(liveness, return_exceptions=True)
 
-    worker.running = True
-    worker.queue_consumer = AsyncMock()
-    worker.queue_consumer.renew_waiting_export_leases.side_effect = RuntimeError("redis")
+    job = ExportRequest(task_id="waiting-lease", user_id=42, chat_id=100)
+    await redis_client.rpush(worker.queue_consumer.queue_name, job.model_dump_json())
+    await redis_client.set(RedisKeys.active_export(job.user_id), job.task_id, ex=30)
+    leases = asyncio.create_task(renew_waiting_leases(worker, interval=0.01))
+    try:
+        async with asyncio.timeout(2):
+            while await redis_client.ttl(RedisKeys.active_export(job.user_id)) <= 30:
+                await asyncio.sleep(0.01)
+        assert 3598 <= await redis_client.ttl(RedisKeys.active_export(job.user_id)) <= 3600
+    finally:
+        leases.cancel()
+        await asyncio.gather(leases, return_exceptions=True)
 
-    async def stop_lease_loop(seconds):
-        assert seconds == 60
-        worker.running = False
-
-    monkeypatch.setattr("main.asyncio.sleep", stop_lease_loop)
-    await worker._renew_waiting_leases()
-    worker.queue_consumer.renew_waiting_export_leases.assert_awaited_once()
-    worker.control_redis.info.assert_awaited_once_with("memory")
+    async with redis_client.disconnected():
+        caplog.clear()
+        leases = asyncio.create_task(renew_waiting_leases(worker, interval=0.01))
+        try:
+            async with asyncio.timeout(2):
+                while "Could not renew queued export leases" not in caplog.text:
+                    await asyncio.sleep(0.01)
+            assert not leases.done()
+        finally:
+            leases.cancel()
+            await asyncio.gather(leases, return_exceptions=True)
 
 
 @pytest.mark.asyncio
@@ -1314,16 +1498,17 @@ async def test_initialize_refuses_staging_recovery_with_pending_delivery(tmp_pat
 
 
 @pytest.mark.asyncio
-async def test_cleanup_logs_cancel_retry_task_failure():
+async def test_cleanup_logs_cancel_retry_task_failure(tmp_path, caplog):
     worker = ExportWorker()
-
-    async def fail_task():
-        raise RuntimeError("retry loop failed")
-
-    worker._cancel_finalization_retry_task = asyncio.create_task(fail_task())
-    await asyncio.sleep(0)
+    missing_executable = tmp_path / "missing-retry-process"
+    worker._cancel_finalization_retry_task = asyncio.create_task(
+        asyncio.create_subprocess_exec(str(missing_executable))
+    )
+    await asyncio.wait({worker._cancel_finalization_retry_task})
     await worker.cleanup()
     assert worker._cancel_finalization_retry_task is None
+    assert "Cancellation retry task failed during cleanup" in caplog.text
+    assert str(missing_executable) in caplog.text
 
 
 def _wire_fallback_worker(worker, tmp_path, monkeypatch):
@@ -2836,30 +3021,35 @@ class TestCancelBeforeStart:
 class TestActiveProcessingJobHelpers:
 
     @pytest.mark.asyncio
-    async def test_set_active_processing_job(self):
+    async def test_set_active_processing_job(self, redis_client):
         worker = ExportWorker()
-        worker.control_redis = AsyncMock()
-        worker.control_redis.eval = AsyncMock(return_value=1)
-
+        worker.control_redis = redis_client
         await worker.set_active_processing_job("export_abc123")
-
-        worker.control_redis.eval.assert_awaited_once()
-        script, num_keys, key, task_id, ttl = worker.control_redis.eval.await_args.args
+        script, num_keys, key, task_id, ttl = redis_client.only_command("EVAL")
         assert "current ~= ARGV[1]" in script
         assert (num_keys, key, task_id, ttl) == (1, "active_processing_job", "export_abc123", "180")
+        assert await redis_client.get(key) == task_id
+        assert 179 <= await redis_client.ttl(key) <= 180
+        await redis_client.expire(key, 30)
+        await worker.set_active_processing_job("another")
+        assert await redis_client.get(key) == task_id
+        assert 0 < await redis_client.ttl(key) <= 30
+        await worker.set_active_processing_job(task_id)
+        assert 179 <= await redis_client.ttl(key) <= 180
 
     @pytest.mark.asyncio
-    async def test_clear_active_processing_job(self):
+    async def test_clear_active_processing_job(self, redis_client):
         worker = ExportWorker()
-        worker.control_redis = AsyncMock()
-        worker.control_redis.eval = AsyncMock(return_value=1)
-
+        worker.control_redis = redis_client
+        await redis_client.set("active_processing_job", "export_abc123")
+        await worker.clear_active_processing_job("another")
+        assert await redis_client.get("active_processing_job") == "export_abc123"
+        redis_client.commands.clear()
         await worker.clear_active_processing_job("export_abc123")
-
-        worker.control_redis.eval.assert_awaited_once()
-        script, num_keys, key, expected = worker.control_redis.eval.await_args.args
+        script, num_keys, key, expected = redis_client.only_command("EVAL")
         assert "GET', KEYS[1]) == ARGV[1]" in script
         assert (num_keys, key, expected) == (1, "active_processing_job", "export_abc123")
+        assert not await redis_client.exists(key)
 
     @pytest.mark.asyncio
     async def test_set_active_processing_job_no_redis(self):
@@ -3149,32 +3339,23 @@ class TestExportWorkerTopicSupport:
 @pytest.mark.asyncio
 class TestHeartbeat:
 
-    async def test_heartbeat_writes_key_with_ttl(self):
+    async def test_heartbeat_writes_key_with_ttl(self, redis_client):
         worker = ExportWorker()
-        worker.control_redis = AsyncMock()
-
+        worker.control_redis = redis_client
+        started = int(time.time())
         await worker.heartbeat("task_abc", stage="fetch")
-
-        # active_processing_job is conditionally refreshed via Lua eval; the two
-        # remaining SETs are the heartbeat and job:processing marker.
-        assert worker.control_redis.set.call_count == 2
-        calls = worker.control_redis.set.call_args_list
-        keys = [c.args[0] for c in calls]
-        assert "worker:heartbeat:task_abc" in keys
-        assert "job:processing:task_abc" in keys
-        assert any("active_processing_job" in str(c) for c in worker.control_redis.eval.call_args_list)
-
-        heartbeat_call = next(c for c in calls if c.args[0] == "worker:heartbeat:task_abc")
-        import json as _json
-        payload = _json.loads(heartbeat_call.args[1])
+        keys = [cmd[1] for cmd in redis_client.commands if cmd[0] == "SET"]
+        assert keys == ["worker:heartbeat:task_abc", "job:processing:task_abc"]
+        assert redis_client.only_command("EVAL")[2] == "active_processing_job"
+        assert await redis_client.get("active_processing_job") == "task_abc"
+        heartbeat, processing = await redis_client.mget(*keys)
+        assert heartbeat == processing
+        payload = json.loads(heartbeat)
         assert payload["stage"] == "fetch"
         assert isinstance(payload["ts"], int)
-        assert heartbeat_call.kwargs.get("ex") == 120
-
-        # job:processing:{task_id} TTL = JOB_TIMEOUT (1800s) — long-running protection
-        from config import settings as _settings
-        job_proc_call = next(c for c in calls if c.args[0] == "job:processing:task_abc")
-        assert job_proc_call.kwargs.get("ex") == _settings.JOB_TIMEOUT
+        assert started <= payload["ts"] <= int(time.time())
+        assert 119 <= await redis_client.ttl(keys[0]) <= 120
+        assert settings.JOB_TIMEOUT - 1 <= await redis_client.ttl(keys[1]) <= settings.JOB_TIMEOUT
 
     async def test_heartbeat_without_redis_is_noop(self):
         worker = ExportWorker()
@@ -3182,80 +3363,71 @@ class TestHeartbeat:
         # Не должен падать при отсутствии Redis
         await worker.heartbeat("task_abc")
 
-    async def test_heartbeat_swallows_redis_errors(self):
-        """Redis down не должен ронять экспорт — heartbeat best-effort."""
+    async def test_heartbeat_swallows_redis_errors(self, redis_client):
         worker = ExportWorker()
-        worker.control_redis = AsyncMock()
-        worker.control_redis.set = AsyncMock(side_effect=ConnectionError("Redis down"))
+        worker.control_redis = redis_client
+        async with redis_client.disconnected():
+            with pytest.raises(RedisConnectionError):
+                await redis_client.ping()
+            await worker.heartbeat("task_abc")
+        assert [cmd[1] for cmd in redis_client.commands if cmd[0] == "SET"] == [
+            "worker:heartbeat:task_abc", "job:processing:task_abc"]
+        assert await redis_client.dbsize() == 0
 
-        # Must not raise
+    async def test_clear_heartbeat_deletes_key(self, redis_client):
+        worker = ExportWorker()
+        worker.control_redis = redis_client
         await worker.heartbeat("task_abc")
-
-    async def test_clear_heartbeat_deletes_key(self):
-        worker = ExportWorker()
-        worker.control_redis = AsyncMock()
-
+        assert await redis_client.exists("worker:heartbeat:task_abc")
         await worker.clear_heartbeat("task_abc")
+        assert redis_client.only_command("DEL") == ("worker:heartbeat:task_abc",)
+        assert not await redis_client.exists("worker:heartbeat:task_abc")
+        assert await redis_client.exists("job:processing:task_abc")
 
-        worker.control_redis.delete.assert_called_once_with(
-            "worker:heartbeat:task_abc"
-        )
-
-    async def test_cancel_checker_renews_leases_without_faking_progress(self):
-        """Cancel polling keeps ownership alive without reporting work progress."""
+    async def test_cancel_checker_renews_leases_without_faking_progress(self, redis_client):
         worker = ExportWorker()
-        worker.control_redis = AsyncMock()
-        worker.control_redis.get = AsyncMock(return_value=None)  # не отменено
+        worker.control_redis = redis_client
+        await redis_client.set("queue_msg:task_abc", "42:7", ex=30)
+        redis_client.commands.clear()
+        assert await worker._make_cancel_checker("task_abc")() is False
+        assert redis_client.only_command("GET") == ("cancel_export:task_abc",)
+        assert redis_client.only_command("SET")[0] == "job:processing:task_abc"
+        assert redis_client.only_command("EXPIRE")[0] == "queue_msg:task_abc"
+        assert not await redis_client.exists("worker:heartbeat:task_abc")
+        assert 86399 <= await redis_client.ttl("queue_msg:task_abc") <= 86400
+        assert settings.JOB_TIMEOUT - 1 <= await redis_client.ttl("job:processing:task_abc") <= settings.JOB_TIMEOUT
 
-        check = worker._make_cancel_checker("task_abc")
-        result = await check()
-
-        assert result is False
-        set_calls = worker.control_redis.set.call_args_list
-        assert not any(c.args[0] == "worker:heartbeat:task_abc" for c in set_calls)
-        # Processing and queue leases are renewed.
-        assert any(c.args[0] == "job:processing:task_abc" for c in set_calls)
-        assert any(c.args[0] == "queue_msg:task_abc" for c in worker.control_redis.expire.call_args_list)
-        # cancel-get тоже вызван
-        worker.control_redis.get.assert_called_once_with("cancel_export:task_abc")
-
-    async def test_cancel_checker_lease_failure_does_not_break_cancel(self):
-        """Lease observability failures must not block cancellation."""
+    async def test_cancel_checker_lease_failure_does_not_break_cancel(self, redis_client):
         worker = ExportWorker()
-        worker.control_redis = AsyncMock()
-        worker.control_redis.set = AsyncMock(side_effect=ConnectionError("down"))
-        worker.control_redis.get = AsyncMock(return_value="1")  # отменено
+        worker.control_redis = redis_client
+        await redis_client.set("cancel_export:task_abc", "1")
+        await redis_client.execute_command("ACL", "SETUSER", "default", "-set")
+        redis_client.commands.clear()
+        try:
+            assert await worker._make_cancel_checker("task_abc")() is True
+        finally:
+            await redis_client.execute_command("ACL", "SETUSER", "default", "+set")
+        assert redis_client.only_command("GET") == ("cancel_export:task_abc",)
+        assert redis_client.only_command("SET")[0] == "job:processing:task_abc"
+        assert not await redis_client.exists("job:processing:task_abc")
 
-        check = worker._make_cancel_checker("task_abc")
-        result = await check()
-
-        assert result is True
-        worker.control_redis.get.assert_called_once_with("cancel_export:task_abc")
-
-    async def test_cancel_checker_does_not_emit_heartbeat_as_side_effect(self):
-        """An idle wait must not look like useful work to liveness observers."""
+    async def test_cancel_checker_does_not_emit_heartbeat_as_side_effect(self, redis_client):
         worker = ExportWorker()
-        worker.control_redis = AsyncMock()
-        worker.control_redis.get = AsyncMock(return_value=None)
+        worker.control_redis = redis_client
+        key = "worker:heartbeat:task_abc"
+        await redis_client.set(key, "previous", ex=20)
+        redis_client.commands.clear()
+        assert await worker._make_cancel_checker("task_abc")() is False
+        assert redis_client.only_command("GET") == ("cancel_export:task_abc",)
+        assert not any(cmd[:2] == ("SET", key) for cmd in redis_client.commands)
+        assert await redis_client.get(key) == "previous"
+        assert 0 < await redis_client.ttl(key) <= 20
 
-        check = worker._make_cancel_checker("task_abc")
-        result = await check()
-
-        assert result is False
-        set_calls = worker.control_redis.set.call_args_list
-        assert not any(
-            call_args.args[0] == "worker:heartbeat:task_abc"
-            for call_args in set_calls
-        )
-        worker.control_redis.get.assert_called_once_with("cancel_export:task_abc")
-
-    async def test_cleanup_job_clears_heartbeat(self):
-        """После завершения job — убираем heartbeat, чтобы observer видел
-        'job закончился', а не 'живёт ещё 2 минуты по TTL'."""
+    async def test_cleanup_job_clears_heartbeat(self, redis_client):
         worker = ExportWorker()
-        worker.control_redis = AsyncMock()
-        worker.control_redis.get = AsyncMock(return_value=None)
-
+        worker.control_redis = redis_client
+        await worker.heartbeat("task_abc")
+        assert await redis_client.exists("worker:heartbeat:task_abc")
         job = ExportRequest(
             task_id="task_abc", user_id=1, chat_id=-100,
             limit=0, offset_id=0,
@@ -3263,8 +3435,8 @@ class TestHeartbeat:
         )
         await worker._cleanup_job(job)
 
-        delete_calls = [c.args[0] for c in worker.control_redis.delete.call_args_list]
-        assert "worker:heartbeat:task_abc" in delete_calls
+        assert ("DEL", "worker:heartbeat:task_abc") in redis_client.commands
+        assert not await redis_client.exists("worker:heartbeat:task_abc")
 
 
 class TestPublicChatWorkerBoundary:
@@ -3598,9 +3770,8 @@ async def test_failed_access_pending_redis_retries_from_journal_without_second_n
     assert not restarted._delivery_journal.pending()
 
 
-async def test_completed_stream_wrong_type_does_not_commit_marker_or_drop_staging(monkeypatch):
-    monkeypatch.setattr(fakeredis.aioredis.FakeReader, "at_eof", lambda _: False, raising=False)
-    redis = fakeredis.aioredis.FakeRedis(server=fakeredis.FakeServer(), decode_responses=True)
+async def test_completed_stream_wrong_type_does_not_commit_marker_or_drop_staging(redis_client):
+    redis = redis_client
     queue = QueueConsumer()
     queue.redis_client = redis
     job = ExportRequest(task_id="completed-stream", chat_id=900, user_id=42)
@@ -3628,9 +3799,8 @@ async def test_completed_stream_wrong_type_does_not_commit_marker_or_drop_stagin
 
 
 @pytest.mark.asyncio
-async def test_watchdog_after_completed_commit_does_not_replace_success_with_timeout(tmp_path, monkeypatch):
-    monkeypatch.setattr(fakeredis.aioredis.FakeReader, "at_eof", lambda _: False, raising=False)
-    redis = fakeredis.aioredis.FakeRedis(server=fakeredis.FakeServer(), decode_responses=True)
+async def test_watchdog_after_completed_commit_does_not_replace_success_with_timeout(redis_client, tmp_path):
+    redis = redis_client
     job = ExportRequest(task_id="completed-before-timeout", user_id=41, user_chat_id=41, chat_id=100)
     worker = ExportWorker()
     worker.control_redis = redis
@@ -3679,9 +3849,8 @@ async def test_watchdog_after_completed_commit_does_not_replace_success_with_tim
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("lost_reply", [False, True])
-async def test_failure_after_accepted_cancel_commits_only_cancellation(monkeypatch, tmp_path, lost_reply):
-    monkeypatch.setattr(fakeredis.aioredis.FakeReader, "at_eof", lambda _: False, raising=False)
-    redis = fakeredis.aioredis.FakeRedis(server=fakeredis.FakeServer(), decode_responses=True)
+async def test_failure_after_accepted_cancel_commits_only_cancellation(redis_client, monkeypatch, tmp_path, lost_reply):
+    redis = redis_client
     job = ExportRequest(task_id="failed-while-cancelling", user_id=41, user_chat_id=41, chat_id=100)
     worker = ExportWorker()
     worker.control_redis = redis
@@ -3763,10 +3932,9 @@ def _fail_card_check(transient, redis, job, outcome):
 @pytest.mark.asyncio
 @pytest.mark.parametrize("outcome", ["cancel", "already_cancelled", "card", "no_card", "restart", "initial_fence",
                                      "pending_failed", "pending_stored", "fence_error", "lookup_error"])
-async def test_manual_failure_awaits_redis_before_notice(monkeypatch, tmp_path, outcome):
-    monkeypatch.setattr(fakeredis.aioredis.FakeReader, "at_eof", lambda _: False, raising=False)
+async def test_manual_failure_awaits_redis_before_notice(redis_client, monkeypatch, tmp_path, outcome):
     worker = ExportWorker()
-    redis = fakeredis.aioredis.FakeRedis(server=fakeredis.FakeServer(), decode_responses=True)
+    redis = redis_client
     worker.control_redis = redis
     worker.java_client = AsyncMock()
     worker.queue_consumer = QueueConsumer()
@@ -3849,12 +4017,11 @@ async def test_manual_failure_awaits_redis_before_notice(monkeypatch, tmp_path, 
 
 
 @pytest.mark.asyncio
-async def test_failed_conversion_respects_cancel_accepted_during_upload(monkeypatch, tmp_path):
+async def test_failed_conversion_respects_cancel_accepted_during_upload(redis_client, tmp_path):
     from java_client import JavaBotClient
 
-    monkeypatch.setattr(fakeredis.aioredis.FakeReader, "at_eof", lambda _: False, raising=False)
     worker = ExportWorker()
-    redis = fakeredis.aioredis.FakeRedis(server=fakeredis.FakeServer(), decode_responses=True)
+    redis = redis_client
     worker.control_redis = redis
     worker.queue_consumer = QueueConsumer()
     worker.queue_consumer.redis_client = redis
@@ -3891,10 +4058,9 @@ async def test_failed_conversion_respects_cancel_accepted_during_upload(monkeypa
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("outcome", ["sent", "failed", "cancelled"])
-async def test_failure_notice_is_fenced_before_terminal_event(outcome, monkeypatch):
-    monkeypatch.setattr(fakeredis.aioredis.FakeReader, "at_eof", lambda _: False, raising=False)
+async def test_failure_notice_is_fenced_before_terminal_event(redis_client, outcome):
     worker = ExportWorker()
-    redis = fakeredis.aioredis.FakeRedis(server=fakeredis.FakeServer(), decode_responses=True)
+    redis = redis_client
     worker.control_redis = redis
     job = ExportRequest(task_id="export_1234567890abcdef", user_id=42, user_chat_id=42, chat_id=100)
     pending = f"failure_notice_pending:{job.task_id}"
@@ -3921,9 +4087,8 @@ async def test_failure_notice_is_fenced_before_terminal_event(outcome, monkeypat
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("card", ["stored", "pending", "missing", "fence_error", "lookup_error"])
-async def test_recovery_failure_notice_retry_respects_interactive_card(card, monkeypatch):
-    monkeypatch.setattr(fakeredis.aioredis.FakeReader, "at_eof", lambda _: False, raising=False)
-    redis = fakeredis.aioredis.FakeRedis(server=fakeredis.FakeServer(), decode_responses=True)
+async def test_recovery_failure_notice_retry_respects_interactive_card(redis_client, card, monkeypatch):
+    redis = redis_client
     worker = ExportWorker()
     worker.control_redis = redis
     job = ExportRequest(task_id="export_1234567890abcdef", user_id=42, user_chat_id=42, chat_id=100)

@@ -51,6 +51,13 @@ jobs:
             .mvn/maven.config
             ops/maven-package.sh
 
+      - name: Install SQLite CLI for host backup checks
+        run: |
+          if ! command -v sqlite3 >/dev/null; then
+            sudo apt-get update -qq
+            sudo apt-get install -y sqlite3
+          fi
+
       - name: Build and test
         env:
           # origin/main already points at the candidate on this runner.
@@ -62,7 +69,9 @@ jobs:
           bash ops/maven-package.sh
 
       - name: Require Redis integration tests to pass
-        run: python3 ops/check-java-tests.py redis
+        run: |
+          python3 ops/check-java-tests.py redis
+          python3 ops/test-redis-reports.py
 
       - name: Require SQLite upgrade and recovery tests to pass
         run: python3 ops/check-java-tests.py migration
@@ -84,17 +93,29 @@ jobs:
 
   deploy-checks:
     runs-on: ubuntu-24.04
-    timeout-minutes: 8
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
       - run: |
           sudo apt-get update -qq
-          sudo apt-get install -y redis-server sqlite3
+          test "${{ runner.environment }}" = github-hosted
+          sudo apt-get install -y redis-server sqlite3 nginx openssl
+          sudo systemctl stop nginx.service
+          source ops/production-compose.sh
+          if ! deployment_compose_version_supported "$(docker compose version --short)"; then
+            sudo apt-get install -y docker-compose-v2
+            export DOCKER_CONFIG="$(mktemp -d)"
+            mkdir -p "$DOCKER_CONFIG/cli-plugins"
+            ln -s /usr/libexec/docker/cli-plugins/docker-compose "$DOCKER_CONFIG/cli-plugins/docker-compose"
+            deployment_compose_version_supported "$(docker compose version --short)"
+          fi
           redis-server --version | grep -Eq 'v=7[.]'
-          python3 ops/test-ci-guards.py
-          python3 ops/test-production-deploy.py
+          docker pull redis:7-alpine
+          GUARD_RUNNER="${{ runner.environment }}" python3 ops/test-ci-guards.py
+          docker pull python:3.11-slim
+          GUARD_RUNNER="${{ runner.environment }}" python3 ops/test-production-deploy.py
           python3 ops/test-backup-cache.py
-          python3 ops/test-release-queue-guard.py
+          GUARD_RUNNER="${{ runner.environment }}" python3 ops/test-release-queue-guard.py
 
   docker:
     name: Publish Docker Image
@@ -235,7 +256,8 @@ jobs:
     # Use the same Redis major for the pre-SSH guard as in production.
     runs-on: ubuntu-24.04
     needs: [docker, prepare-legacy-cache]
-    timeout-minutes: 32
+    # Allow the optional 15-minute rehearsal before the normal release window.
+    timeout-minutes: 47
     permissions:
       contents: read
       packages: write
@@ -248,11 +270,22 @@ jobs:
 
       - name: Test release queue guard
         run: |
+          test "${{ runner.environment }}" = github-hosted
           sudo apt-get update -qq
           sudo apt-get install -y redis-server
           command -v redis-server redis-cli
           redis-server --version | grep -Eq 'v=7[.]'
-          python3 ops/test-release-queue-guard.py
+          source ops/production-compose.sh
+          if ! deployment_compose_version_supported "$(docker compose version --short)"; then
+            sudo apt-get install -y docker-compose-v2
+            export DOCKER_CONFIG="$(mktemp -d)"
+            mkdir -p "$DOCKER_CONFIG/cli-plugins"
+            ln -s /usr/libexec/docker/cli-plugins/docker-compose "$DOCKER_CONFIG/cli-plugins/docker-compose"
+            deployment_compose_version_supported "$(docker compose version --short)"
+          fi
+          docker pull python:3.11-slim
+          docker pull redis:7-alpine
+          GUARD_RUNNER="${{ runner.environment }}" python3 ops/test-release-queue-guard.py
 
       - name: Require current main before any production changes
         run: |
@@ -366,13 +399,13 @@ jobs:
           port: ${{ secrets.SERVER_PORT }}
           username: ${{ secrets.SERVER_USER }}
           key: ${{ secrets.SERVER_SSH_KEY }}
-          source: docker-compose.prod.yml,.env,ops/backup-cache.sh,ops/release-queue-guard.sh,ops/production-compose.sh,ops/cache-deploy.sh,ops/cache-trials.sh,ops/cache-trial.py,src/main/resources/db/changelog/recover-bot-users.sql,src/main/resources/db/changelog/recover-export-chats.sql
+          source: docker-compose.prod.yml,.env,ops/backup-cache.sh,ops/release-queue-guard.sh,ops/release-queue-addresses.py,ops/production-compose.sh,ops/cache-deploy.sh,ops/cache-trials.sh,ops/cache-trial.py,src/main/resources/db/changelog/recover-bot-users.sql,src/main/resources/db/changelog/recover-export-chats.sql
           target: ${{ secrets.SERVER_DEPLOY_PATH }}/.deploy-${{ github.run_id }}-${{ github.run_attempt }}/
           tar_tmp_path: ${{ secrets.SERVER_DEPLOY_PATH }}/.deploy-${{ github.run_id }}-${{ github.run_attempt }}/
           strip_components: 0
 
       - name: Measure legacy cache migration before drain
-        if: ${{ vars.CACHE_TRIALS == '' }}
+        if: ${{ vars.CACHE_MIGRATION_SHA == github.sha && vars.CACHE_TRIALS == '' }}
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           GH_ACTOR: ${{ github.actor }}
@@ -403,15 +436,15 @@ jobs:
             source "$DEPLOY_CANDIDATE/ops/production-compose.sh"
             source "$DEPLOY_CANDIDATE/ops/cache-deploy.sh"
             source "$DEPLOY_CANDIDATE/ops/cache-trials.sh"
-            cache_measure_release
+            CACHE_POLICY=migrate cache_measure_release
 
       - name: Bound offline work by remaining job time
         env:
-          TRIALS: ${{ vars.CACHE_TRIALS }}
+          TRIALS: ${{ vars.CACHE_MIGRATION_SHA == github.sha && vars.CACHE_TRIALS || '' }}
         run: |
           [[ $TRIALS =~ ^[0-9:,]*$ ]]
           echo "CACHE_TRIALS=$TRIALS" >> "$GITHUB_ENV"
-          echo "CACHE_JOB_LEFT=$((1920 + CACHE_JOB_START - $(cut -d. -f1 /proc/uptime)))" >> "$GITHUB_ENV"
+          echo "CACHE_JOB_LEFT=$((2820 + CACHE_JOB_START - $(cut -d. -f1 /proc/uptime)))" >> "$GITHUB_ENV"
 
       - name: SSH Deploy
         # SECURITY: pinned to SHA to prevent supply-chain attack (tag can be moved).
@@ -424,11 +457,12 @@ jobs:
           username: ${{ secrets.SERVER_USER }}
           key: ${{ secrets.SERVER_SSH_KEY }}
           envs: GH_TOKEN,GH_ACTOR,DEPLOY_BASE,CACHE_TRIALS,CACHE_JOB_LEFT
-          command_timeout: 25m
+          command_timeout: 30m
           script: |
             set -euo pipefail
             CACHE_BEGIN=$(cut -d. -f1 /proc/uptime)
             CACHE_SHA=${{ github.sha }}
+            CACHE_POLICY=${{ vars.CACHE_MIGRATION_SHA == github.sha && 'migrate' || 'keep' }}
             CACHE_TRIALS=${CACHE_TRIALS:-}
             cd "$DEPLOY_BASE"
 
@@ -721,7 +755,7 @@ jobs:
               # A failed start command alone does not prove the container never ran.
               # Only accept a positive stay-created signal from the exact candidate.
               if CANDIDATE_STATE=$(docker inspect --format='{{.State.Status}} {{.State.StartedAt}}' "$CANDIDATE_WORKER_ID") &&
-                  [[ "$CANDIDATE_STATE" == 'created 0001-01-01T00:00:00Z' ]]; then
+                  deployment_worker_never_started "$CANDIDATE_STATE"; then
                 CANDIDATE_WORKER_MAY_HAVE_RUN=0
               fi
               echo "FAIL: python-worker could not start"

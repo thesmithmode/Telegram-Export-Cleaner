@@ -65,6 +65,63 @@ def rows(path):
         return {name: sorted(db.execute(f"SELECT * FROM {name}")) for name, in tables}
 
 
+def test_keep_legacy_checks_without_replacing_or_rebuilding(legacy, monkeypatch):
+    import cache_migration as migration
+    before, inode = rows(legacy), legacy.stat().st_ino
+    monkeypatch.setenv("CACHE_KEEP_LEGACY", "1")
+    assert migration.preflight(legacy, False) == "preserve"
+    assert run_migration(legacy) == "preserved"
+    assert legacy.stat().st_ino == inode and rows(legacy) == before and mode(legacy) == 0
+    assert migration.load(legacy) is None
+    with closing(sqlite3.connect(legacy)) as db:
+        db.execute("CREATE TABLE unexpected(x)")
+    with pytest.raises(migration.Refused, match="schema objects"):
+        run_migration(legacy)
+
+
+def test_keep_legacy_after_completed_rollback(legacy, monkeypatch):
+    import cache_migration as migration
+    with monkeypatch.context() as fault:
+        fault.setenv("CACHE_TRIAL_MAX_BYTES", "1")
+        with pytest.raises(migration.Refused, match="trial size"):
+            run_migration(legacy)
+    assert migration.confirm_previous(legacy, "a"*40, "b"*64) == "released"
+    with closing(sqlite3.connect(legacy)) as db:
+        db.execute("INSERT INTO cache_metadata VALUES('after_rollback','new')")
+        db.commit()
+    before = rows(legacy)
+    monkeypatch.setenv("CACHE_KEEP_LEGACY", "1")
+    assert migration.preflight(legacy, False) == "preserve"
+    assert run_migration(legacy) == "preserved"
+    assert rows(legacy) == before and mode(legacy) == 0
+    (migration.load(legacy).work / "backup.db").touch(mode=0o600)
+    assert migration.preflight(legacy, False) == "pending"
+    with pytest.raises(migration.Refused, match="unexpected legacy state"):
+        run_migration(legacy)
+
+
+def test_keep_legacy_rollback_rechecks_source(legacy, monkeypatch):
+    import cache_migration as migration
+
+    def timeout(db):
+        raise TimeoutError
+
+    before = rows(legacy)
+    monkeypatch.setenv("CACHE_KEEP_LEGACY", "1")
+    with monkeypatch.context() as fault:
+        fault.setattr(migration, "integrity", timeout)
+        with pytest.raises(TimeoutError):
+            run_migration(legacy)
+        with pytest.raises(TimeoutError):
+            migration.confirm_previous(legacy, "a"*40, "b"*64)
+    assert migration.confirm_previous(legacy, "a"*40, "b"*64) == "preserved"
+    assert migration.load(legacy) is None and rows(legacy) == before
+    with closing(sqlite3.connect(legacy)) as db:
+        db.execute("CREATE TABLE unexpected(x)")
+    with pytest.raises(migration.Refused, match="schema objects"):
+        migration.confirm_previous(legacy, "a"*40, "b"*64)
+
+
 async def test_cutover_preserves_every_row_and_repeat_skips(legacy, capsys):
     before, size = rows(legacy), legacy.stat().st_size
     assert run_migration(legacy) == "migrated"
@@ -121,22 +178,41 @@ def test_candidate_drift_blocks_replace(legacy, change, monkeypatch):
     assert legacy.stat().st_ino == inode and rows(legacy) == before
 
 
+def stop_traced_process(script, *args):
+    import select
+    import signal
+
+    process = subprocess.Popen([sys.executable, "-c", script, *map(str, args)],
+                               cwd=Path(__file__).resolve().parents[1],
+                               stderr=subprocess.PIPE)
+    try:
+        ready, _, _ = select.select([process.stderr], [], [], 30)
+        assert ready and process.stderr.readline() == b"ready\n"
+        process.kill()
+        assert process.wait(timeout=10) == -signal.SIGKILL
+    finally:
+        if process.poll() is None:
+            process.kill()
+            process.wait(timeout=10)
+        process.stderr.close()
+
+
 @pytest.mark.parametrize("phase", ["preparing", "ready", "installed", "verified", "armed"])
 def test_crash_reentry_never_discards_worker_writes(legacy, phase):
     original = rows(legacy)
     script = """
-import os, sys, pathlib, cache_migration as m
-save = m.record
-def crash(*args, **kw):
-    save(*args, **kw)
-    if args[1] == sys.argv[2]:
-        os._exit(79)
-m.record = crash
+import os, signal, sys, pathlib, cache_migration as m, cache_journal
+def trace(frame, event, arg):
+    if (frame.f_code is cache_journal.record.__code__ and event == "return"
+            and frame.f_locals["phase"] == sys.argv[2]):
+        sys.stderr.write("ready\\n")
+        sys.stderr.flush()
+        os.kill(os.getpid(), signal.SIGSTOP)
+    return trace
+sys.settrace(trace)
 m.migrate(pathlib.Path(sys.argv[1]), "a"*40, "b"*64)
 """
-    result = subprocess.run([sys.executable, "-c", script, str(legacy), phase],
-                            cwd=Path(__file__).resolve().parents[1], timeout=30)
-    assert result.returncode == 79
+    stop_traced_process(script, legacy, phase)
     if phase == "armed":
         with closing(sqlite3.connect(legacy)) as db:
             db.execute("INSERT INTO cache_metadata VALUES('new','write')")
@@ -199,7 +275,8 @@ def test_unavailable_source_cannot_switch(legacy, monkeypatch, case):
     inode = legacy.stat().st_ino
     with closing(sqlite3.connect(legacy)) as db, open(legacy, "rb") as lock:
         if case == "disk":
-            monkeypatch.setattr(shutil, "disk_usage", lambda _: shutil._ntuple_diskusage(0, 0, 0))
+            free_mb = shutil.disk_usage(legacy.parent).free // (1024 * 1024)
+            monkeypatch.setenv("EXPORT_MIN_FREE_DISK_MB", str(free_mb + 1))
         if case == "writer":
             db.execute("BEGIN IMMEDIATE")
         if case == "reader":
@@ -321,6 +398,10 @@ def test_confirm_previous_requires_exact_unstarted_operation(legacy, monkeypatch
     monkeypatch.setattr(migration, "rebuild", lambda _: (_ for _ in ()).throw(OSError()))
     with pytest.raises(OSError):
         run_migration(legacy)
+    with monkeypatch.context() as keep:
+        keep.setenv("CACHE_KEEP_LEGACY", "1")
+        with pytest.raises(migration.Refused, match="unexpected legacy state"):
+            migration.confirm_previous(legacy, "a"*40, "b"*64)
     with pytest.raises(ValueError):
         migration.confirm_previous(legacy, "a"*40, "c"*64)
     assert migration.confirm_previous(legacy, "a"*40, "b"*64) == "released"
@@ -483,20 +564,19 @@ def test_interrupted_installed_comparison_can_resume(legacy):
     import cache_migration as migration
     before = rows(legacy)
     script = """
-import os, sys, pathlib, cache_migration as m, cache_snapshot
+import os, signal, sys, pathlib, cache_migration as m, cache_snapshot
 path = pathlib.Path(sys.argv[1])
-original = cache_snapshot.compare_rows
-def crash(left, right, table):
-    count = original(left, right, table)
-    if m.load(path).phase == "installed":
-        os._exit(79)
-    return count
-cache_snapshot.compare_rows = crash
+def trace(frame, event, arg):
+    if (frame.f_code is cache_snapshot.compare_rows.__code__ and event == "return"
+            and m.load(path).phase == "installed"):
+        sys.stderr.write("ready\\n")
+        sys.stderr.flush()
+        os.kill(os.getpid(), signal.SIGSTOP)
+    return trace
+sys.settrace(trace)
 m.migrate(path, "a"*40, "b"*64)
 """
-    result = subprocess.run([sys.executable, "-c", script, str(legacy)],
-                            cwd=Path(__file__).resolve().parents[1], timeout=30)
-    assert result.returncode == 79
+    stop_traced_process(script, legacy)
     state = migration.load(legacy)
     assert state.phase == "installed"
     assert run_migration(legacy) == "incremental"

@@ -1,69 +1,71 @@
 package com.tcleaner.api;
 
-import com.tcleaner.core.TelegramExporter;
-import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
-import org.springframework.boot.webmvc.test.autoconfigure.AutoConfigureMockMvc;
+import org.springframework.beans.factory.annotation.Value;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.data.redis.core.StringRedisTemplate;
-import org.springframework.http.MediaType;
-import org.springframework.test.context.bean.override.mockito.MockitoBean;
-import org.springframework.test.web.servlet.MockMvc;
 
-import static org.mockito.Mockito.never;
-import static org.mockito.Mockito.verify;
-import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post;
-import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
+import java.net.URI;
+import java.net.http.HttpClient;
+import java.net.http.HttpRequest;
+import java.net.http.HttpResponse;
+import java.time.Duration;
+import java.util.UUID;
 
-@SpringBootTest
-@AutoConfigureMockMvc
-@DisplayName("Idempotency filter security order")
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertNull;
+
+@SpringBootTest(webEnvironment = SpringBootTest.WebEnvironment.RANDOM_PORT,
+        properties = {"server.address=127.0.0.1", "telegram.bot.token="})
 class IdempotencyKeyFilterSecurityOrderTest {
 
+    @Value("${local.server.port}")
+    private int port;
+
     @Autowired
-    private MockMvc mockMvc;
-
-    @MockitoBean
-    private TelegramExporter mockExporter;
-
-    @MockitoBean
     private StringRedisTemplate redis;
 
     @Test
-    @DisplayName("unauthenticated dashboard request with Idempotency-Key does not allocate Redis state")
     void unauthenticatedDashboardRequestDoesNotAllocateRedisState() throws Exception {
-        mockMvc.perform(post("/dashboard/api/me/feedback")
-                .header(IdempotencyKeyFilter.HEADER, "attack-dashboard-key-12345")
-                .contentType(MediaType.APPLICATION_JSON)
-                .content("{}"))
-            .andExpect(status().isForbidden());
-
-        verify(redis, never()).opsForValue();
+        assertNoReservation("/dashboard/api/me/feedback", 403);
     }
 
     @Test
-    @DisplayName("API request with invalid X-API-Key does not allocate Redis state")
     void invalidApiKeyRequestDoesNotAllocateRedisState() throws Exception {
-        mockMvc.perform(post("/api/convert")
-                .header(IdempotencyKeyFilter.HEADER, "attack-api-key-1234567890")
-                .header("X-API-Key", "wrong-key")
-                .contentType(MediaType.APPLICATION_JSON)
-                .content("{}"))
-            .andExpect(status().isUnauthorized());
-
-        verify(redis, never()).opsForValue();
+        assertNoReservation("/api/convert", 401);
     }
 
     @Test
-    @DisplayName("public Telegram login request with Idempotency-Key does not allocate Redis state")
     void publicTelegramLoginRequestDoesNotAllocateRedisState() throws Exception {
-        mockMvc.perform(post("/dashboard/login/telegram")
-                .header(IdempotencyKeyFilter.HEADER, "attack-login-key-1234567890")
-                .contentType(MediaType.APPLICATION_JSON)
-                .content("{}"))
-            .andExpect(status().isBadRequest());
+        assertNoReservation("/dashboard/login/telegram", 400);
+    }
 
-        verify(redis, never()).opsForValue();
+    private void assertNoReservation(String path, int expected) throws Exception {
+        String key = UUID.randomUUID().toString();
+        String redisKey = IdempotencyKeyFilter.KEY_PREFIX + path + ":" + key;
+        var builder = HttpRequest.newBuilder(URI.create("http://127.0.0.1:" + port + path))
+                .header(IdempotencyKeyFilter.HEADER, key)
+                .header("Content-Type", "application/json")
+                .POST(HttpRequest.BodyPublishers.ofString("{}"));
+        if (path.equals("/api/convert")) {
+            builder.header("X-API-Key", UUID.randomUUID().toString());
+        }
+        var request = builder.build();
+        try (var client = HttpClient.newHttpClient()) {
+            assertNull(redis.opsForValue().get(redisKey));
+            assertEquals(expected, client.send(request, HttpResponse.BodyHandlers.discarding()).statusCode());
+            assertNull(redis.opsForValue().get(redisKey));
+
+            // An early reservation would return 409 even if later cleaned up on rejection.
+            String owner = UUID.randomUUID().toString();
+            assertEquals(Boolean.TRUE, redis.opsForValue().setIfAbsent(redisKey, owner, Duration.ofMinutes(1)));
+            try {
+                assertEquals(expected, client.send(request, HttpResponse.BodyHandlers.discarding()).statusCode());
+                assertEquals(owner, redis.opsForValue().get(redisKey));
+            } finally {
+                redis.delete(redisKey);
+            }
+        }
     }
 }

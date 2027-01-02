@@ -1,9 +1,10 @@
 import os
+import contextlib
+import io
 import subprocess
 import tempfile
 import unittest
 from pathlib import Path
-from unittest.mock import patch
 
 import gate
 from trees import measure
@@ -69,17 +70,15 @@ class Limits(unittest.TestCase):
 
     def test_warnings_do_not_block_but_ci_rejects_growth(self):
         row = ('app.py', 'C', 3, 'methods', 85, 86, 30)
-        with patch('builtins.print') as output:
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output):
             self.assertEqual(gate.report([row], enforce=False), 0)
             self.assertEqual(gate.report([row], enforce=True), 1)
-            self.assertIn('85 -> 86', output.call_args_list[-1].args[0])
+        self.assertEqual(output.getvalue().count('85 -> 86'), 2)
 
 
 class GitComparison(unittest.TestCase):
     def setUp(self):
-        roots = patch.object(gate, 'ROOTS', ())
-        roots.start()
-        self.addCleanup(roots.stop)
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.addCleanup(os.chdir, Path.cwd())

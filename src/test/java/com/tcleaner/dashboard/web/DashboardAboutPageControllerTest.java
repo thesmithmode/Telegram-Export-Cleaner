@@ -1,25 +1,18 @@
 package com.tcleaner.dashboard.web;
 
-import com.tcleaner.core.TelegramExporter;
+import org.junit.jupiter.api.extension.RegisterExtension;
+import static org.assertj.core.api.Assertions.assertThat;
+import com.tcleaner.dashboard.DashboardHttp;
+import com.tcleaner.dashboard.DashboardHttpTest;
 import com.tcleaner.dashboard.DashboardTestUsers;
 import com.tcleaner.dashboard.auth.DashboardUserDetails;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
-import org.springframework.boot.webmvc.test.autoconfigure.AutoConfigureMockMvc;
-import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.test.context.TestPropertySource;
-import org.springframework.test.context.bean.override.mockito.MockitoBean;
-import org.springframework.test.web.servlet.MockMvc;
 
-import static org.springframework.security.test.web.servlet.request.SecurityMockMvcRequestPostProcessors.user;
-import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
-import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.model;
-import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
-import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.view;
 
-@SpringBootTest
-@AutoConfigureMockMvc
+@DashboardHttpTest
 @TestPropertySource(properties = "dashboard.donate.ton=EQCtest-ton-address-1234567890")
 @DisplayName("DashboardAboutPageController")
 class DashboardAboutPageControllerTest {
@@ -27,29 +20,28 @@ class DashboardAboutPageControllerTest {
     private static final DashboardUserDetails USER_42 = DashboardTestUsers.user("alice", 42L);
     private static final DashboardUserDetails ADMIN = DashboardTestUsers.admin();
 
-    @Autowired private MockMvc mvc;
-    @MockitoBean private TelegramExporter mockExporter;
+    @RegisterExtension final DashboardHttp http = new DashboardHttp();
 
     @Test
     @DisplayName("USER GET /dashboard/about → 403")
     void userCannotReachPage() throws Exception {
-        mvc.perform(get("/dashboard/about").with(user(USER_42)))
-                .andExpect(status().isForbidden());
+        http.as(USER_42).get().uri("/dashboard/about").exchange()
+                .expectStatus().isForbidden();
     }
 
     @Test
     @DisplayName("ADMIN тоже может открыть /dashboard/about (для просмотра TON)")
     void adminGetsPage() throws Exception {
-        mvc.perform(get("/dashboard/about").with(user(ADMIN)))
-                .andExpect(status().isOk())
-                .andExpect(view().name("dashboard/about"))
-                .andExpect(model().attribute("donateTon", "EQCtest-ton-address-1234567890"));
+        http.as(ADMIN).get().uri("/dashboard/about").exchange()
+                .expectStatus().isOk()
+                .expectBody(String.class).value(html -> assertThat(html).contains("class=\"about-page\""))
+                .value(html -> assertThat(html).contains("data-donate-ton=\"EQCtest-ton-address-1234567890\""));
     }
 
     @Test
     @DisplayName("анонимный → redirect на /dashboard/login")
     void anonymousRedirects() throws Exception {
-        mvc.perform(get("/dashboard/about"))
-                .andExpect(status().is3xxRedirection());
+        http.anonymous().get().uri("/dashboard/about").exchange()
+                .expectStatus().is3xxRedirection();
     }
 }

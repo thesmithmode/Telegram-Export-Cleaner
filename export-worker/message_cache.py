@@ -48,6 +48,11 @@ _CHAT_META_SIZE_SELECT_SQL = """
 """
 
 
+def _cache_target_bytes(configured: int, logical_size: int, total: int, free: int, reserve: int) -> int:
+    # Recovery and export staging share the filesystem with the cache.
+    return min(configured, total // 2, max(0, logical_size + free - reserve))
+
+
 def _copy_artifact_block(src, dst):
     block_size = 1024 * 1024
     block = src.read(block_size)
@@ -1792,9 +1797,7 @@ class MessageCache:
         except OSError:
             return configured
         reserve = max(0, settings.EXPORT_MIN_FREE_DISK_MB) * 1024 * 1024
-        # The cache shares this filesystem with recovery and staging. Cache
-        # only up to half of it and do not consume the export disk reserve.
-        return min(configured, space.total // 2, max(0, logical_size + space.free - reserve))
+        return _cache_target_bytes(configured, logical_size, space.total, space.free, reserve)
 
     async def _evict_impl(self) -> int:
         if self._db is None:

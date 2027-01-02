@@ -1,12 +1,10 @@
 package com.tcleaner.dashboard.service.ingestion;
 
-import com.tcleaner.core.TelegramExporter;
 import com.tcleaner.dashboard.domain.BotUser;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
-import org.springframework.test.context.bean.override.mockito.MockitoBean;
 import org.springframework.transaction.annotation.Transactional;
 
 import java.time.Instant;
@@ -28,8 +26,6 @@ class BotUserUpserterTest {
     @Autowired
     private jakarta.persistence.EntityManager entityManager;
 
-    @MockitoBean
-    private TelegramExporter mockExporter;
 
     @Test
     @DisplayName("первый upsert создаёт запись с firstSeen = seenAt и нулевыми счётчиками")

@@ -2,7 +2,9 @@
 import re
 from pathlib import Path
 from string import Formatter
-from unittest.mock import AsyncMock
+from urllib.parse import parse_qs
+
+import httpx
 
 import pytest
 
@@ -11,20 +13,33 @@ from models import ExportRequest, SendResponsePayload
 
 
 @pytest.mark.asyncio
-async def test_worker_progress_and_error_use_the_jobs_language():
+async def test_worker_progress_and_error_use_the_jobs_language(tmp_path):
     client = JavaBotClient()
     client.bot_token = "test"
-    client._http_client.post = AsyncMock()
+    messages = []
+
+    async def record(request):
+        form = parse_qs((await request.aread()).decode())
+        messages.append((request.method, request.url.path, form["chat_id"], form["text"]))
+
+    await client._http_client.aclose()
+    client._http_client = httpx.AsyncClient(
+        transport=httpx.AsyncHTTPTransport(uds=str(tmp_path / "absent.sock")),
+        event_hooks={"request": [record]},
+    )
     job = ExportRequest(task_id="test", user_id=42, chat_id="@publicchat", language="de")
     payload = SendResponsePayload(
         task_id=job.task_id, status="failed", messages=[], user_chat_id=42,
         error="internal detail must not be sent", error_code="TIMEOUT", language=job.language,
     )
     try:
-        await client.send_progress_update(42, "test", 0, counting=True, language=job.language)
-        assert "Nachrichten werden gezählt" in client._http_client.post.await_args.kwargs["data"]["text"]
-        await client.send_response(payload)
-        notice = client._http_client.post.await_args.kwargs["data"]["text"]
+        assert await client.send_progress_update(42, "test", 0, counting=True, language=job.language) is None
+        [(method, path, ids, [progress])] = messages
+        assert (method, path, ids) == ("POST", "/bottest/sendMessage", ["42"])
+        assert "Nachrichten werden gezählt" in progress
+        assert not await client.send_response(payload)
+        [_, (method, path, ids, [notice])] = messages
+        assert (method, path, ids) == ("POST", "/bottest/sendMessage", ["42"])
         assert "Zeitüberschreitung" in notice
         assert "internal detail must not be sent" not in notice
     finally:

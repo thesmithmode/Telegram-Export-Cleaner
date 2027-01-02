@@ -12,7 +12,8 @@ import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Nested;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
-import org.mockito.Mockito;
+import com.fasterxml.jackson.databind.DeserializationFeature;
+import com.fasterxml.jackson.databind.exc.MismatchedInputException;
 
 import java.io.IOException;
 import java.io.StringWriter;
@@ -28,8 +29,6 @@ import java.util.concurrent.Future;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
-import static org.mockito.Mockito.never;
-import static org.mockito.Mockito.verify;
 
 @DisplayName("TelegramExporter - Streaming API")
 class TelegramExporterStreamingTest {
@@ -44,6 +43,22 @@ class TelegramExporterStreamingTest {
         ObjectMapper mapper = new ObjectMapper();
         mapper.registerModule(new JavaTimeModule());
         exporter = new TelegramExporter(mapper, new MessageProcessor());
+    }
+
+    @Test
+    void strictStreamRejectsNonObjectsAndDuplicateMessageArrays() {
+        for (String input : List.of("""
+                {"messages":[42]}
+                """, """
+                {"messages":[],"metadata":{},"messages":[]}
+                """)) {
+            var stream = new java.io.ByteArrayInputStream(input.getBytes(java.nio.charset.StandardCharsets.UTF_8));
+            var output = new StringWriter();
+            assertThatThrownBy(() -> exporter.processStream(stream, null, output, false))
+                    .isInstanceOfSatisfying(TelegramExporterException.class,
+                            ex -> assertThat(ex.getErrorCode()).isEqualTo("INVALID_JSON"));
+            assertThat(output.toString()).isEmpty();
+        }
     }
 
     @Test
@@ -93,10 +108,10 @@ class TelegramExporterStreamingTest {
         @Test
         @DisplayName("Compatibility API не строит дерево всего JSON")
         void compatibilityApiUsesStreamingParser() throws IOException {
-            ObjectMapper mapper = Mockito.spy(new ObjectMapper());
+            ObjectMapper mapper = new ObjectMapper().enable(DeserializationFeature.FAIL_ON_READING_DUP_TREE_KEY);
             TelegramExporter compatibilityExporter = new TelegramExporter(mapper, new MessageProcessor());
             Path file = write("""
-                    {"messages": [
+                    {"metadata": {"extra": 1, "extra": 2}, "messages": [
                         {"date": "2025-06-24T10:00:00", "text": "Hello"},
                         {"date": "2025-06-25T10:00:00", "text": "World"}
                     ]}
@@ -105,7 +120,10 @@ class TelegramExporterStreamingTest {
             List<String> result = compatibilityExporter.processFile(file);
 
             assertThat(result).containsExactly("20250624 Hello", "20250625 World");
-            verify(mapper, never()).readTree(file.toFile());
+            // A whole-document read rejects duplicate metadata. Streaming skips it.
+            assertThatThrownBy(() -> mapper.readTree(file.toFile()))
+                    .isInstanceOf(MismatchedInputException.class)
+                    .hasMessageContaining("extra");
         }
 
         @Test

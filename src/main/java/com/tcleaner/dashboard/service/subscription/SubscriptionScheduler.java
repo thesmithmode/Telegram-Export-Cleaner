@@ -97,28 +97,7 @@ public class SubscriptionScheduler {
                 return;
             }
 
-            // Rotate after the last successful owner, including when only one slot opens per tick.
-            var queues = new LinkedHashMap<Long, ArrayDeque<ChatSubscription>>();
-            for (var row : candidates) {
-                queues.computeIfAbsent(row.getBotUserId(), ignored -> new ArrayDeque<>()).add(row);
-            }
-            var owners = new ArrayDeque<>(queues.keySet());
-            if (queues.containsKey(lastServed)) {
-                while (!owners.getLast().equals(lastServed)) owners.addLast(owners.removeFirst());
-            }
-            while (budget > 0 && !owners.isEmpty()) {
-                Long owner = owners.removeFirst();
-                var queue = queues.get(owner);
-                while (!queue.isEmpty()) {
-                    var row = queue.removeFirst();
-                    if (processCandidate(row, chatsById.get(row.getChatRefId()), now)) {
-                        lastServed = owner;
-                        budget--;
-                        break;
-                    }
-                }
-                if (!queue.isEmpty()) owners.addLast(owner);
-            }
+            processCandidates(candidates, chatsById, now, budget);
         } catch (Exception e) {
             errorsCounter.increment();
             log.error("Critical error in SubscriptionScheduler: {}", e.getMessage(), e);
@@ -128,7 +107,32 @@ public class SubscriptionScheduler {
         }
     }
 
-    private boolean processCandidate(ChatSubscription sub, Chat chat, Instant now) {
+    void processCandidates(List<ChatSubscription> candidates, Map<Long, Chat> chatsById, Instant now, long budget) {
+        // Rotate after the last successful owner, including when only one slot opens per tick.
+        var queues = new LinkedHashMap<Long, ArrayDeque<ChatSubscription>>();
+        for (var row : candidates) {
+            queues.computeIfAbsent(row.getBotUserId(), ignored -> new ArrayDeque<>()).add(row);
+        }
+        var owners = new ArrayDeque<>(queues.keySet());
+        if (queues.containsKey(lastServed)) {
+            while (!owners.getLast().equals(lastServed)) owners.addLast(owners.removeFirst());
+        }
+        while (budget > 0 && !owners.isEmpty()) {
+            Long owner = owners.removeFirst();
+            var queue = queues.get(owner);
+            while (!queue.isEmpty()) {
+                var row = queue.removeFirst();
+                if (processCandidate(row, chatsById.get(row.getChatRefId()), now)) {
+                    lastServed = owner;
+                    budget--;
+                    break;
+                }
+            }
+            if (!queue.isEmpty()) owners.addLast(owner);
+        }
+    }
+
+    boolean processCandidate(ChatSubscription sub, Chat chat, Instant now) {
         MDC.put("subscription_id", String.valueOf(sub.getId()));
         try {
             Instant startedAt = now.truncatedTo(ChronoUnit.SECONDS);

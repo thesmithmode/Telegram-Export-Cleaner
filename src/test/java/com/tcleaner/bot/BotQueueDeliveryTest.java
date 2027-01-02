@@ -1,40 +1,66 @@
 package com.tcleaner.bot;
 
 import com.tcleaner.core.BotLanguage;
-import com.tcleaner.dashboard.service.ingestion.BotUserUpserter;
 import org.junit.jupiter.api.Test;
-import org.springframework.dao.DataAccessResourceFailureException;
+import org.springframework.dao.DataAccessException;
+import org.springframework.data.redis.connection.RedisStandaloneConfiguration;
+import org.springframework.data.redis.connection.lettuce.LettuceConnectionFactory;
+import org.springframework.data.redis.core.RedisCallback;
+import org.springframework.data.redis.core.StringRedisTemplate;
+import org.telegram.telegrambots.client.okhttp.OkHttpTelegramClient;
+import org.telegram.telegrambots.meta.TelegramUrl;
 
-import static org.junit.jupiter.api.Assertions.assertEquals;
-import static org.mockito.ArgumentMatchers.any;
-import static org.mockito.ArgumentMatchers.contains;
-import static org.mockito.ArgumentMatchers.eq;
-import static org.mockito.Mockito.mock;
-import static org.mockito.Mockito.verify;
-import static org.mockito.Mockito.when;
+import java.util.UUID;
 
-class BotQueueDeliveryTest {
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
+class BotQueueDeliveryTest extends ExportJobProducerRedisFixture {
     @Test
     void optionalPositionReadFailureDoesNotLoseAnAlreadyAcceptedExport() {
-        var producer = mock(ExportJobProducer.class);
-        var messenger = mock(BotMessenger.class);
-        var users = mock(BotUserUpserter.class);
-        var sessions = new BotSessionRegistry();
-        var i18n = new BotI18n(new BotI18nConfig().botMessageSource());
-        var commands = new ExportBotCommandHandler(producer, messenger, i18n,
-                new BotKeyboards(i18n), sessions, users, new QueueDisplayBuilder(i18n));
-        when(users.resolveLanguage(42L)).thenReturn(BotLanguage.EN);
-        when(producer.enqueue(42L, 42L, "fixture", null, null, null,
-                i18n.msg(BotLanguage.EN, "bot.button.cancel_export"))).thenReturn("export_fixture");
-        when(producer.getUserQueuePosition("export_fixture")).thenThrow(new DataAccessResourceFailureException("offline"));
-        when(messenger.sendWithKeyboardGetId(eq(42L), contains("export_fixture"), any())).thenReturn(7);
-        when(producer.storeQueueMsgId("export_fixture", 42L, 7)).thenReturn(true);
-
-        commands.handleMessageText(42L, 42L, "@fixture", BotWorkAdmission.IMMEDIATE);
-        commands.startExport(42L, 42L, 0, BotWorkAdmission.IMMEDIATE);
-
-        verify(producer).storeQueueMsgId("export_fixture", 42L, 7);
-        assertEquals(UserSession.State.IDLE, sessions.get(42L).getState());
+        String task = producer.enqueue(userId, userId, "@fixture");
+        taskIds.add(task);
+        String username = "tec_test_" + namespace;
+        String password = UUID.randomUUID().toString();
+        redis.execute((RedisCallback<Object>) connection -> connection.execute("ACL",
+                bytes("SETUSER"), bytes(username), bytes("reset"), bytes("on"), bytes(">" + password),
+                bytes("~*"), bytes("+@all"), bytes("-eval"), bytes("-evalsha")));
+        try {
+            var config = new RedisStandaloneConfiguration(System.getenv("TEC_TEST_REDIS_HOST"),
+                    Integer.parseInt(System.getenv("TEC_TEST_REDIS_PORT")));
+            config.setUsername(username);
+            config.setPassword(password);
+            var deniedFactory = new LettuceConnectionFactory(config);
+            deniedFactory.afterPropertiesSet();
+            try {
+                var deniedRedis = new StringRedisTemplate(deniedFactory);
+                deniedRedis.afterPropertiesSet();
+                var deniedProducer = producer(deniedRedis, queueName, statsStreamKey);
+                assertThatThrownBy(() -> deniedProducer.getUserQueuePosition(task)).isInstanceOf(DataAccessException.class);
+                var session = new UserSession();
+                session.setState(UserSession.State.AWAITING_DATE_CHOICE);
+                session.setChatId("@fixture");
+                session.setChatDisplay("@fixture");
+                var i18n = new BotI18n(new BotI18nConfig().botMessageSource());
+                String queueInfo = AcceptedExport.queueInfo(session, task, deniedProducer,
+                        new QueueDisplayBuilder(i18n), BotLanguage.EN);
+                assertThat(queueInfo).isEmpty();
+                assertThat(session.getState()).isEqualTo(UserSession.State.IDLE);
+                assertThat(i18n.msg(BotLanguage.EN, "bot.task.accepted", task, "@fixture", "", queueInfo))
+                        .contains(task);
+                assertThat(redis.opsForValue().get(activeExportKey())).isEqualTo(task);
+                assertThat(redis.opsForList().size(queueName)).isEqualTo(1);
+                var client = new OkHttpTelegramClient("test-token", new TelegramUrl("http", "127.0.0.1", 1, false));
+                var messenger = new BotMessenger(client, "test-token");
+                ExportBotCommandHandler.registerQueueCard(producer, messenger, task, userId, 7);
+                assertThat(producer.getQueueMessageRef(task))
+                        .isEqualTo(new ExportJobProducer.QueueMessageRef(userId, 7));
+                assertThat(session.getState()).isEqualTo(UserSession.State.IDLE);
+            } finally {
+                deniedFactory.destroy();
+            }
+        } finally {
+            com.tcleaner.RedisTestAcl.deleteUser(username);
+        }
     }
 }

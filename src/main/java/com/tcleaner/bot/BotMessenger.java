@@ -21,15 +21,12 @@ import org.telegram.telegrambots.meta.api.methods.GetFile;
 import org.telegram.telegrambots.meta.api.methods.botapimethods.BotApiMethod;
 import org.telegram.telegrambots.meta.api.methods.invoices.SendInvoice;
 import org.telegram.telegrambots.meta.api.methods.send.SendMessage;
-import org.telegram.telegrambots.meta.api.methods.commands.SetMyCommands;
 import org.telegram.telegrambots.meta.api.methods.groupadministration.GetChat;
 import org.telegram.telegrambots.meta.api.methods.updatingmessages.EditMessageText;
 import org.telegram.telegrambots.meta.api.methods.updatingmessages.EditMessageReplyMarkup;
 import org.telegram.telegrambots.meta.api.objects.chat.ChatFullInfo;
 import org.telegram.telegrambots.meta.api.objects.commands.BotCommand;
 import org.telegram.telegrambots.meta.api.objects.message.Message;
-import org.telegram.telegrambots.meta.api.objects.commands.scope.BotCommandScopeChat;
-import org.telegram.telegrambots.meta.api.objects.commands.scope.BotCommandScopeDefault;
 import org.telegram.telegrambots.meta.api.objects.replykeyboard.ForceReplyKeyboard;
 import org.telegram.telegrambots.meta.api.objects.replykeyboard.InlineKeyboardMarkup;
 import org.telegram.telegrambots.meta.exceptions.TelegramApiException;
@@ -37,7 +34,6 @@ import org.telegram.telegrambots.meta.exceptions.TelegramApiRequestException;
 import org.telegram.telegrambots.meta.generics.TelegramClient;
 import org.telegram.telegrambots.meta.api.methods.menubutton.SetChatMenuButton;
 import org.telegram.telegrambots.meta.api.objects.menubutton.MenuButtonWebApp;
-import org.telegram.telegrambots.meta.api.objects.menubutton.MenuButtonCommands;
 import org.telegram.telegrambots.meta.api.methods.updatingmessages.DeleteMessage;
 import org.telegram.telegrambots.meta.api.objects.webapp.WebAppInfo;
 
@@ -120,20 +116,15 @@ public class BotMessenger {
         long deadline = System.nanoTime() + admissionTimeout.toNanos();
         try {
             while (true) {
-                Long delay = botRateRedis.execute(BOT_API_SLOT, keys);
-                if (delay == null || delay <= 0) {
+                Duration delay = BotRateAdmission.delay(botRateRedis.execute(BOT_API_SLOT, keys),
+                        deadline - System.nanoTime());
+                if (delay == null) {
                     return;
                 }
-                if (Duration.ofMillis(delay).toNanos() > deadline - System.nanoTime()) {
-                    throw new TelegramApiException("Bot API rate-limit admission timed out");
-                }
-                Thread.sleep(Duration.ofMillis(delay));
+                BotRateAdmission.pause(delay);
             }
         } catch (DataAccessException unavailable) {
             log.warn("Bot API rate limiter unavailable in Redis");
-        } catch (InterruptedException interrupted) {
-            Thread.currentThread().interrupt();
-            throw new TelegramApiException("Bot API rate-limit admission interrupted");
         }
     }
 
@@ -145,7 +136,7 @@ public class BotMessenger {
             List<String> keys = List.of(BOT_API_GLOBAL, "{tec-bot-api}:chat:" + chatId,
                     "{tec-bot-api}:background");
             Long delay = botRateRedis.execute(BOT_API_SLOT, keys, "background");
-            if (delay != null && delay <= 0) {
+            if (BotRateAdmission.backgroundAllowed(delay)) {
                 return;
             }
         } catch (DataAccessException unavailable) {
@@ -164,7 +155,7 @@ public class BotMessenger {
         };
     }
 
-    private SendMessage.SendMessageBuilder<?, ?> buildMessage(long chatId, String text) {
+    static SendMessage.SendMessageBuilder<?, ?> buildMessage(long chatId, String text) {
         return SendMessage.builder()
                 .disableWebPagePreview(true)
                 .chatId(String.valueOf(chatId))
@@ -179,25 +170,25 @@ public class BotMessenger {
     private <T extends Serializable> T executeWithRateLimitRetry(BotApiMethod<T> method, boolean terminalMessage)
             throws TelegramApiException {
         Duration admissionTimeout = terminalMessage ? Duration.ofSeconds(30) : Duration.ofSeconds(8);
-        try {
-            return executeAdmitted(method, admissionTimeout);
-        } catch (TelegramApiRequestException rejected) {
-            var parameters = rejected.getParameters();
-            Integer seconds = parameters == null ? null : parameters.getRetryAfter();
-            if (!Integer.valueOf(429).equals(rejected.getErrorCode())
-                    || seconds == null || seconds < 1 || seconds > (terminalMessage ? 60 : 5)
-                    || method instanceof AnswerCallbackQuery) {
-                throw rejected;
-            }
+        var retries = new BotRetryState(method, terminalMessage);
+        while (true) {
             try {
-                Thread.sleep(Duration.ofSeconds(seconds));
-            } catch (InterruptedException interrupted) {
-                Thread.currentThread().interrupt();
-                throw rejected;
+                return executeAdmitted(method, admissionTimeout);
+            } catch (TelegramApiRequestException rejected) {
+                Duration delay = retries.retryAfter(rejected);
+                if (delay == null) throw rejected;
+                waitForRetry(delay, rejected);
             }
-            // Only a definitive 429 permits replay. Never replay a timeout
-            // or another ambiguous outcome for a non-idempotent send.
-            return executeAdmitted(method, admissionTimeout);
+        }
+    }
+
+    static void waitForRetry(Duration delay, TelegramApiRequestException rejected)
+            throws TelegramApiRequestException {
+        try {
+            Thread.sleep(delay);
+        } catch (InterruptedException interrupted) {
+            Thread.currentThread().interrupt();
+            throw rejected;
         }
     }
 
@@ -232,72 +223,11 @@ public class BotMessenger {
     }
 
     byte[] readExportDocument(String fileId, int byteCount) {
-        Call call;
         try {
             var file = executeWithRateLimitRetry(GetFile.builder().fileId(fileId).build());
-            call = fileHttp.newCall(new Request.Builder().url(file.getFileUrl(botToken)).build());
+            return BotFileDownload.read(fileHttp.newCall(BotFileDownload.request(file, botToken)), byteCount);
         } catch (TelegramApiException | IllegalArgumentException ex) {
             throw new com.tcleaner.ai.AiVault.Unavailable();
-        }
-
-        var download = new CompletableFuture<byte[]>();
-        call.enqueue(new Callback() {
-            @Override
-            public void onFailure(Call failed, IOException error) {
-                download.completeExceptionally(error);
-            }
-
-            @Override
-            public void onResponse(Call received, Response response) {
-                byte[] content;
-                try (response) {
-                    var body = response.body();
-                    if (!response.isSuccessful() || body == null || body.contentLength() > byteCount) {
-                        received.cancel();
-                        throw new com.tcleaner.ai.AiVault.Unavailable();
-                    }
-                    content = readApprovedBody(received, body.byteStream(), byteCount);
-                } catch (IOException | RuntimeException ex) {
-                    download.completeExceptionally(ex);
-                    return;
-                }
-                if (!download.complete(content)) {
-                    Arrays.fill(content, (byte) 0);
-                }
-            }
-        });
-
-        try {
-            return download.get();
-        } catch (InterruptedException ex) {
-            // Interrupting the waiter alone does not stop OkHttp's asynchronous read.
-            call.cancel();
-            download.cancel(false);
-            Thread.currentThread().interrupt();
-            throw new com.tcleaner.ai.AiVault.Unavailable();
-        } catch (ExecutionException ex) {
-            throw new com.tcleaner.ai.AiVault.Unavailable();
-        }
-    }
-
-    private static byte[] readApprovedBody(Call call, java.io.InputStream stream, int byteCount) throws IOException {
-        byte[] content = new byte[byteCount];
-        try {
-            for (int offset = 0; offset < byteCount;) {
-                int read = stream.read(content, offset, byteCount - offset);
-                if (read < 0) {
-                    throw new com.tcleaner.ai.AiVault.Unavailable();
-                }
-                offset += read;
-            }
-            if (stream.read() != -1) {
-                throw new com.tcleaner.ai.AiVault.Unavailable();
-            }
-            return content;
-        } catch (IOException | RuntimeException ex) {
-            call.cancel();
-            Arrays.fill(content, (byte) 0);
-            throw ex;
         }
     }
 
@@ -314,7 +244,7 @@ public class BotMessenger {
         // terminal-state reconciliation. Other chat replies use send().
         Message sent = executeQuietly(buildMessage(chatId, text).build(),
                 "Не удалось отправить сообщение в чат " + chatId, true, true);
-        return sent != null ? sent.getMessageId() : 0;
+        return BotSendOutcome.messageId(sent);
     }
 
     /**
@@ -326,7 +256,7 @@ public class BotMessenger {
     }
 
     public boolean trySendWithKeyboard(long chatId, String text, InlineKeyboardMarkup keyboard) {
-        return trySendWithKeyboardOutcome(chatId, text, keyboard) == SendOutcome.DELIVERED;
+        return BotSendOutcome.isDelivered(trySendWithKeyboardOutcome(chatId, text, keyboard));
     }
 
     record AnnouncementResult(String status, int retryAfter) {}
@@ -342,36 +272,28 @@ public class BotMessenger {
         long deadline = System.nanoTime() + Math.max(0, budget.toNanos());
         Duration margin = Duration.ofSeconds(2);
         admitInteractive(method, deadline, margin);
-        try {
-            return executeInteractiveRequest(method, deadline);
-        } catch (TelegramApiRequestException rejected) {
-            Integer status = rejected.getErrorCode();
-            log.warn("Interactive Telegram request failed with status {}", status);
-            var parameters = rejected.getParameters();
-            Integer seconds = parameters == null ? null : parameters.getRetryAfter();
-            int maxRetryAfter = method instanceof AnswerPreCheckoutQuery ? 2 : 5;
-            long left = deadline - System.nanoTime();
-            if (!Integer.valueOf(429).equals(status) || seconds == null || seconds < 1
-                    || seconds > maxRetryAfter || left <= Duration.ofSeconds(seconds).plus(margin).toNanos()) {
-                throw rejected;
-            }
-            try {
-                Thread.sleep(Duration.ofSeconds(seconds));
-            } catch (InterruptedException interrupted) {
-                Thread.currentThread().interrupt();
-                throw rejected;
-            }
-            try {
-                admitInteractive(method, deadline, margin);
-            } catch (TelegramApiException admissionFailure) {
-                throw rejected;
-            }
+        var retries = new BotInteractiveRetryState(method);
+        boolean retrying = false;
+        while (true) {
             try {
                 return executeInteractiveRequest(method, deadline);
-            } catch (TelegramApiRequestException retryFailure) {
-                log.warn("Interactive Telegram retry failed with status {}", retryFailure.getErrorCode());
-                throw retryFailure;
+            } catch (TelegramApiRequestException rejected) {
+                log.warn(retrying ? "Interactive Telegram retry failed with status {}"
+                        : "Interactive Telegram request failed with status {}", rejected.getErrorCode());
+                Duration delay = retries.requireRetry(rejected, Duration.ofNanos(deadline - System.nanoTime()));
+                waitForRetry(delay, rejected);
+                admitInteractiveRetry(method, deadline, margin, rejected);
+                retrying = true;
             }
+        }
+    }
+
+    private void admitInteractiveRetry(BotApiMethod<?> method, long deadline, Duration margin,
+                                       TelegramApiRequestException rejected) throws TelegramApiException {
+        try {
+            admitInteractive(method, deadline, margin);
+        } catch (TelegramApiException admissionFailure) {
+            throw rejected;
         }
     }
 
@@ -410,14 +332,7 @@ public class BotMessenger {
             var sent = telegramClient.execute(buildMessage(owner, body).build());
             return new AnnouncementResult(sent == null ? "UNKNOWN" : "SENT", 0);
         } catch (TelegramApiRequestException rejected) {
-            if (Integer.valueOf(429).equals(rejected.getErrorCode())) {
-                var params = rejected.getParameters();
-                Integer delay = params == null ? null : params.getRetryAfter();
-                return new AnnouncementResult("QUEUED", delay == null ? 60 : Math.max(1, delay));
-            }
-            Integer status = rejected.getErrorCode();
-            return new AnnouncementResult(status != null && status >= 400 && status < 500
-                    ? "REJECTED" : "UNKNOWN", 0);
+            return BotSendOutcome.announcementFailure(rejected);
         } catch (TelegramApiException | RuntimeException uncertain) {
             return new AnnouncementResult("UNKNOWN", 0);
         }
@@ -427,26 +342,23 @@ public class BotMessenger {
         SendMessage message = buildMessage(chatId, text).replyMarkup(keyboard).build();
         try {
             Message sent = executeWithRateLimitRetry(message);
-            if (sent != null) {
+            SendOutcome outcome = BotSendOutcome.delivery(sent);
+            if (outcome == SendOutcome.DELIVERED) {
                 log.debug("trySend → ok, chat {}: {} символов", chatId, text.length());
-                return SendOutcome.DELIVERED;
+            } else {
+                log.error("Telegram вернул пустой ответ при отправке в чат {}", chatId);
             }
-            log.error("Telegram вернул пустой ответ при отправке в чат {}", chatId);
-            return SendOutcome.RETRYABLE_FAILURE;
+            return outcome;
         } catch (TelegramApiException e) {
-            if (e instanceof TelegramApiRequestException requestException) {
-                Integer status = requestException.getErrorCode();
-                if (Integer.valueOf(403).equals(status)) {
-                    log.warn("Telegram отклонил отправку, получатель недоступен");
-                    return SendOutcome.RECIPIENT_UNREACHABLE;
-                }
-                if (status != null && status >= 400 && status < 500 && status != 429) {
-                    log.warn("Telegram отклонил отправку, статус {}", status);
-                    return SendOutcome.PERMANENT_FAILURE;
-                }
+            SendOutcome outcome = BotSendOutcome.failure(e);
+            if (outcome == SendOutcome.RECIPIENT_UNREACHABLE) {
+                log.warn("Telegram отклонил отправку, получатель недоступен");
+            } else if (outcome == SendOutcome.PERMANENT_FAILURE) {
+                log.warn("Telegram отклонил отправку, статус {}", ((TelegramApiRequestException) e).getErrorCode());
+            } else {
+                log.error("Не удалось отправить сообщение ({})", e.getClass().getSimpleName());
             }
-            log.error("Не удалось отправить сообщение ({})", e.getClass().getSimpleName());
-            return SendOutcome.RETRYABLE_FAILURE;
+            return outcome;
         }
     }
 
@@ -461,7 +373,7 @@ public class BotMessenger {
                 .build();
         Message sent = executeQuietly(message,
                 "Не удалось отправить сообщение с клавиатурой в чат " + chatId, true);
-        return sent != null ? sent.getMessageId() : 0;
+        return BotSendOutcome.messageId(sent);
     }
 
     /** Returns the existing status card ID so recap progress can edit it in place. */
@@ -473,7 +385,7 @@ public class BotMessenger {
         try {
             Message sent = executeWithRateLimitRetry(buildMessage(chatId, text)
                     .replyMarkup(keyboard).build());
-            return sent == null ? 0 : sent.getMessageId();
+            return BotSendOutcome.messageId(sent);
         } catch (TelegramApiException | RuntimeException ex) {
             log.warn("Could not send an AI bot message");
             return 0;
@@ -509,48 +421,26 @@ public class BotMessenger {
 
     private EditOutcome tryEditMessageWithOutcome(long chatId, int messageId, String text,
                                                   InlineKeyboardMarkup keyboard, boolean background) {
-        EditMessageText.EditMessageTextBuilder<?, ?> builder = EditMessageText.builder()
-                .disableWebPagePreview(true)
-                .chatId(String.valueOf(chatId))
-                .messageId(messageId)
-                .text(text);
-        if (keyboard != null) {
-            builder.replyMarkup(keyboard);
-        }
+        EditMessageText request = BotMessageRequests.edit(chatId, messageId, text, keyboard);
         try {
             if (background) {
                 admitBackgroundEdit(String.valueOf(chatId));
-                telegramClient.execute(builder.build());
+                telegramClient.execute(request);
             } else {
-                executeWithRateLimitRetry(builder.build());
+                executeWithRateLimitRetry(request);
             }
             return EditOutcome.UPDATED;
         } catch (TelegramApiException e) {
-            // Telegram reports an idempotent retry of the same terminal text as
-            // an error. It already has the desired contents, so it is success.
-            if (e.getMessage() != null
-                    && e.getMessage().toLowerCase(java.util.Locale.ROOT).contains("message is not modified")) {
-                return EditOutcome.UPDATED;
-            }
-            if (isPermanentEditRejection(e)) {
+            EditOutcome outcome = BotEditFailureClassifier.classify(e);
+            if (outcome == EditOutcome.PERMANENT_FAILURE) {
                 log.warn("Telegram отклонил редактирование сообщения {} в чате {}: {}",
                         messageId, chatId, e.getMessage());
-                return EditOutcome.PERMANENT_FAILURE;
+            } else if (outcome == EditOutcome.RETRYABLE_FAILURE) {
+                log.debug("Не удалось отредактировать сообщение {} в чате {}: {}",
+                        messageId, chatId, e.getMessage());
             }
-            log.debug("Не удалось отредактировать сообщение {} в чате {}: {}",
-                    messageId, chatId, e.getMessage());
-            return EditOutcome.RETRYABLE_FAILURE;
+            return outcome;
         }
-    }
-
-    private static boolean isPermanentEditRejection(TelegramApiException exception) {
-        if (!(exception instanceof TelegramApiRequestException requestException)) {
-            return false;
-        }
-        Integer errorCode = requestException.getErrorCode();
-        // A 4xx response will not succeed unchanged. Telegram's 429 is the
-        // explicit rate-limit response and must stay pending for a later retry.
-        return errorCode != null && errorCode >= 400 && errorCode < 500 && errorCode != 429;
     }
 
     public void editMessageWithoutKeyboard(long chatId, int messageId, String text) {
@@ -593,24 +483,22 @@ public class BotMessenger {
                 .replyMarkup(InlineKeyboardMarkup.builder().keyboard(List.of()).build())
                 .build();
         try {
-            return executeWithRateLimitRetry(method) != null;
+            return BotEditFailureClassifier.cleanupResult(executeWithRateLimitRetry(method), null);
         } catch (TelegramApiException failure) {
             // A deleted or already edited message needs no more cleanup attempts.
-            return isPermanentEditRejection(failure);
+            return BotEditFailureClassifier.cleanupResult(null, failure);
         }
     }
 
     public void answerCallback(String callbackQueryId) {
         // Stale callback (юзер закрыл диалог) — типичный debug-кейс.
         executeQuietly(
-                AnswerCallbackQuery.builder().callbackQueryId(callbackQueryId).build(),
+                BotMessageRequests.callback(callbackQueryId),
                 "Не удалось подтвердить callback query " + callbackQueryId, false);
     }
 
     public ChatFullInfo getChatInfo(String chatIdentifier) {
-        GetChat method = GetChat.builder()
-                .chatId(chatIdentifier)
-                .build();
+        GetChat method = BotMessageRequests.chat(chatIdentifier);
         return executeQuietly(method,
                 "Не удалось проверить чат " + chatIdentifier, false);
     }
@@ -621,13 +509,7 @@ public class BotMessenger {
      * регистрируется default-набор (используется как fallback).
      */
     public void setMyCommands(List<BotCommand> commands, String languageCode) {
-        SetMyCommands.SetMyCommandsBuilder<?, ?> builder = SetMyCommands.builder()
-                .commands(commands)
-                .scope(new BotCommandScopeDefault());
-        if (languageCode != null && !languageCode.isBlank()) {
-            builder.languageCode(languageCode);
-        }
-        Boolean ok = executeQuietly(builder.build(),
+        Boolean ok = executeQuietly(BotMessageRequests.commands(commands, languageCode),
                 "Не удалось зарегистрировать slash-команды (lang=" + languageCode + ")", true);
         if (Boolean.TRUE.equals(ok)) {
             log.info("Telegram slash-команды зарегистрированы ({}): lang={}",
@@ -636,14 +518,12 @@ public class BotMessenger {
     }
 
     void setChatCommands(long chatId, List<BotCommand> commands) {
-        executeQuietly(SetMyCommands.builder()
-                .commands(commands)
-                .scope(new BotCommandScopeChat(Long.toString(chatId)))
-                .build(), "Could not apply selected command language", true);
+        executeQuietly(BotMessageRequests.chatCommands(chatId, commands),
+                "Could not apply selected command language", true);
     }
 
     public void resetChatMenuButton() {
-        executeQuietly(SetChatMenuButton.builder().menuButton(new MenuButtonCommands()).build(),
+        executeQuietly(BotMessageRequests.resetMenu(),
                 "Could not reset Telegram menu", true);
     }
 
@@ -681,12 +561,10 @@ public class BotMessenger {
 
     boolean tryEditSensitiveText(long chatId, int messageId, String text, InlineKeyboardMarkup keyboard) {
         try {
-            executeWithRateLimitRetry(EditMessageText.builder().chatId(String.valueOf(chatId))
-                    .messageId(messageId).text(text).replyMarkup(keyboard).disableWebPagePreview(true).build());
-            return true;
+            executeWithRateLimitRetry(BotMessageRequests.edit(chatId, messageId, text, keyboard));
+            return BotEditFailureClassifier.sensitiveEditResult(null);
         } catch (TelegramApiException | RuntimeException ex) {
-            if (ex.getMessage() != null
-                    && ex.getMessage().toLowerCase(java.util.Locale.ROOT).contains("message is not modified")) {
+            if (BotEditFailureClassifier.sensitiveEditResult(ex)) {
                 return true;
             }
             log.warn("Could not edit an AI bot message");
@@ -696,8 +574,8 @@ public class BotMessenger {
 
     public boolean sendSensitive(long chatId, String text, InlineKeyboardMarkup keyboard) {
         try {
-            return executeWithRateLimitRetry(buildMessage(chatId, text)
-                    .replyMarkup(keyboard).build()) != null;
+            return BotSendOutcome.sensitiveDelivery(executeWithRateLimitRetry(buildMessage(chatId, text)
+                    .replyMarkup(keyboard).build()));
         } catch (TelegramApiException | RuntimeException ex) {
             log.warn("Could not send an AI bot message");
             return false;

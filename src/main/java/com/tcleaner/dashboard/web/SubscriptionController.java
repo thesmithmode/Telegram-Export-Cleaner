@@ -39,6 +39,7 @@ import java.time.Instant;
 import java.util.List;
 import java.util.Map;
 import java.util.NoSuchElementException;
+import java.util.function.Supplier;
 import java.util.Set;
 import java.util.stream.Collectors;
 
@@ -153,17 +154,11 @@ public class SubscriptionController {
     public SubscriptionDto get(
             @AuthenticationPrincipal DashboardUserDetails principal,
             @PathVariable Long id) {
-        ChatSubscription sub = subscriptionService.findById(id)
-                .orElseThrow(() -> new ResponseStatusException(NOT_FOUND, "Subscription not found"));
-        if (!accessPolicy.canSeeUser(
-                principal.getDashboardRole(), principal.getBotUserId(), sub.getBotUserId())) {
-            // 404 вместо 403 — не раскрываем факт существования чужой подписки (IDOR)
-            throw new ResponseStatusException(NOT_FOUND, "Subscription not found");
-        }
-        String display = chatRepository.findById(sub.getChatRefId())
-                .map(this::formatChatDisplay)
-                .orElse(String.valueOf(sub.getChatRefId()));
-        return SubscriptionDto.fromEntity(sub, display);
+        return describe(requireVisible(principal, id));
+    }
+
+    SubscriptionDto describe(ChatSubscription sub) {
+        return SubscriptionDto.fromEntity(sub, getChatDisplay(sub.getChatRefId()));
     }
 
     // botUserId берётся из principal — USER не может создать подписку за другого; ADMIN не создаёт вообще.
@@ -203,6 +198,15 @@ public class SubscriptionController {
             throw new ResponseStatusException(CONFLICT, e.getMessage());
         } catch (org.springframework.dao.DataIntegrityViolationException e) {
             throw new ResponseStatusException(CONFLICT, "Subscription conflict");
+        } catch (org.springframework.orm.jpa.JpaSystemException e) {
+            for (Throwable cause = e; cause != null; cause = cause.getCause()) {
+                if (cause instanceof org.sqlite.SQLiteException sqlite
+                        && (sqlite.getResultCode() == org.sqlite.SQLiteErrorCode.SQLITE_CONSTRAINT_UNIQUE
+                        || sqlite.getResultCode() == org.sqlite.SQLiteErrorCode.SQLITE_CONSTRAINT_PRIMARYKEY)) {
+                    throw new ResponseStatusException(CONFLICT, "Subscription conflict", e);
+                }
+            }
+            throw e;
         }
         String display = formatChatDisplay(chat);
         SubscriptionDto dto = SubscriptionDto.fromEntity(created, display);
@@ -216,14 +220,7 @@ public class SubscriptionController {
             @AuthenticationPrincipal DashboardUserDetails principal,
             @PathVariable Long id) {
         ChatSubscription sub = requireVisible(principal, id);
-        try {
-            ChatSubscription paused = subscriptionService.pause(sub.getId());
-            return SubscriptionDto.fromEntity(paused, getChatDisplay(paused.getChatRefId()));
-        } catch (IllegalStateException e) {
-            throw new ResponseStatusException(CONFLICT, e.getMessage());
-        } catch (NoSuchElementException e) {
-            throw new ResponseStatusException(NOT_FOUND, e.getMessage());
-        }
+        return changeStatus(() -> subscriptionService.pause(sub.getId()));
     }
 
     @PatchMapping("/{id}/resume")
@@ -231,16 +228,7 @@ public class SubscriptionController {
             @AuthenticationPrincipal DashboardUserDetails principal,
             @PathVariable Long id) {
         ChatSubscription sub = requireVisible(principal, id);
-        try {
-            ChatSubscription resumed = subscriptionService.resume(sub.getId());
-            return SubscriptionDto.fromEntity(resumed, getChatDisplay(resumed.getChatRefId()));
-        } catch (SubscriptionService.ScheduleLimitReached e) {
-            throw e;
-        } catch (IllegalStateException e) {
-            throw new ResponseStatusException(CONFLICT, e.getMessage());
-        } catch (NoSuchElementException e) {
-            throw new ResponseStatusException(NOT_FOUND, e.getMessage());
-        }
+        return changeStatus(() -> subscriptionService.resume(sub.getId()));
     }
 
     public record RestoreRequest(String version) {}
@@ -254,16 +242,7 @@ public class SubscriptionController {
         catch (NumberFormatException | NullPointerException e) {
             throw new ResponseStatusException(BAD_REQUEST, "Invalid version");
         }
-        try {
-            ChatSubscription restored = subscriptionService.restore(id, sub.getBotUserId(), version);
-            return SubscriptionDto.fromEntity(restored, getChatDisplay(restored.getChatRefId()));
-        } catch (SubscriptionService.ScheduleLimitReached e) {
-            throw e;
-        } catch (IllegalStateException e) {
-            throw new ResponseStatusException(CONFLICT, e.getMessage());
-        } catch (NoSuchElementException e) {
-            throw new ResponseStatusException(NOT_FOUND, e.getMessage());
-        }
+        return changeStatus(() -> subscriptionService.restore(id, sub.getBotUserId(), version));
     }
 
     @DeleteMapping("/{id}")
@@ -271,12 +250,29 @@ public class SubscriptionController {
             @AuthenticationPrincipal DashboardUserDetails principal,
             @PathVariable Long id) {
         ChatSubscription sub = requireVisible(principal, id);
-        try {
+        return mutate(() -> {
             subscriptionService.delete(sub.getId());
+            return ResponseEntity.noContent().build();
+        });
+    }
+
+    private SubscriptionDto changeStatus(Supplier<ChatSubscription> action) {
+        try {
+            return mutate(() -> describe(action.get()));
+        } catch (SubscriptionService.ScheduleLimitReached e) {
+            throw e;
+        } catch (IllegalStateException e) {
+            throw new ResponseStatusException(CONFLICT, e.getMessage());
+        }
+    }
+
+    // A visible schedule can be deleted by another request before the write.
+    static <T> T mutate(Supplier<T> action) {
+        try {
+            return action.get();
         } catch (NoSuchElementException e) {
             throw new ResponseStatusException(NOT_FOUND, e.getMessage());
         }
-        return ResponseEntity.noContent().build();
     }
 
     private ChatSubscription requireVisible(DashboardUserDetails principal, Long id) {

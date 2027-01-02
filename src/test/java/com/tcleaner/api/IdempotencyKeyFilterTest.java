@@ -1,365 +1,463 @@
 package com.tcleaner.api;
 
-import jakarta.servlet.FilterChain;
+import ch.qos.logback.classic.Level;
+import ch.qos.logback.classic.Logger;
+import ch.qos.logback.classic.spi.ILoggingEvent;
+import ch.qos.logback.core.read.ListAppender;
+import jakarta.servlet.DispatcherType;
+import jakarta.servlet.Filter;
 import jakarta.servlet.ServletException;
+import jakarta.servlet.http.HttpServlet;
 import jakarta.servlet.http.HttpServletRequest;
 import jakarta.servlet.http.HttpServletResponse;
+import org.apache.catalina.Context;
+import org.apache.catalina.startup.Tomcat;
+import org.apache.tomcat.util.descriptor.web.FilterDef;
+import org.apache.tomcat.util.descriptor.web.FilterMap;
+import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
+import org.slf4j.LoggerFactory;
+import org.springframework.data.redis.connection.RedisStandaloneConfiguration;
+import org.springframework.data.redis.connection.lettuce.LettuceConnectionFactory;
+import org.springframework.data.redis.core.RedisCallback;
+import org.springframework.data.redis.core.RedisOperations;
+import org.springframework.data.redis.core.SessionCallback;
 import org.springframework.data.redis.core.StringRedisTemplate;
-import org.springframework.data.redis.core.ValueOperations;
 
 import java.io.IOException;
-import java.io.PrintWriter;
-import java.io.StringWriter;
+import java.net.URI;
+import java.net.http.HttpClient;
+import java.net.http.HttpRequest;
+import java.net.http.HttpResponse;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Path;
 import java.time.Duration;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.UUID;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 
 import static org.assertj.core.api.Assertions.assertThat;
-import static org.mockito.ArgumentMatchers.any;
-import static org.mockito.ArgumentMatchers.anyInt;
-import static org.mockito.ArgumentMatchers.anyString;
-import static org.mockito.ArgumentMatchers.eq;
-import static org.mockito.Mockito.mock;
-import static org.mockito.Mockito.never;
-import static org.mockito.Mockito.verify;
-import static org.mockito.Mockito.when;
+import static org.awaitility.Awaitility.await;
 
 class IdempotencyKeyFilterTest {
-
-    private IdempotencyKeyFilter filter;
-    private StringRedisTemplate redis;
-    private ValueOperations<String, String> ops;
-    private HttpServletRequest request;
-    private HttpServletResponse response;
-    private FilterChain chain;
-    private StringWriter responseContent;
+    @TempDir Path directory;
+    private IdempotencyHttpHarness server;
 
     @BeforeEach
-    @SuppressWarnings("unchecked")
-    void setUp() throws IOException {
-        redis = mock(StringRedisTemplate.class);
-        ops = mock(ValueOperations.class);
-        when(redis.opsForValue()).thenReturn(ops);
+    void setUp() throws Exception {
+        server = new IdempotencyHttpHarness(directory, true, false, false);
+    }
 
-        filter = new IdempotencyKeyFilter(redis, true);
-
-        request = mock(HttpServletRequest.class);
-        response = mock(HttpServletResponse.class);
-        chain = mock(FilterChain.class);
-        responseContent = new StringWriter();
-        when(response.getWriter()).thenReturn(new PrintWriter(responseContent));
+    @AfterEach
+    void tearDown() throws Exception {
+        if (server != null) server.close();
     }
 
     @Test
-    void dashboardLoginTelegramIsNotFiltered() {
-        when(request.getRequestURI()).thenReturn("/dashboard/login/telegram");
-
-        assertThat(filter.shouldNotFilter(request)).isTrue();
+    void dashboardLoginTelegramIsNotFiltered() throws Exception {
+        server.assertBypassed("POST", "/dashboard/login/telegram");
     }
 
     @Test
-    void apiHealthIsNotFiltered() {
-        when(request.getRequestURI()).thenReturn("/api/health");
-
-        assertThat(filter.shouldNotFilter(request)).isTrue();
+    void apiHealthIsNotFiltered() throws Exception {
+        server.assertBypassed("POST", "/api/health");
     }
 
     @Test
-    void protectedApiAndDashboardApiAreFiltered() {
-        when(request.getRequestURI()).thenReturn("/api/convert");
-        assertThat(filter.shouldNotFilter(request)).isFalse();
-
-        when(request.getRequestURI()).thenReturn("/dashboard/api/me");
-        assertThat(filter.shouldNotFilter(request)).isFalse();
+    void protectedApiAndDashboardApiAreFiltered() throws Exception {
+        assertThat(server.request("POST", "/api/convert", "short").statusCode()).isEqualTo(400);
+        assertThat(server.request("POST", "/dashboard/api/me", "short").statusCode()).isEqualTo(400);
+        assertThat(server.calls()).isZero();
     }
 
     @Test
-    void getRequestBypassesFilter() throws ServletException, IOException {
-        when(request.getMethod()).thenReturn("GET");
-        when(request.getRequestURI()).thenReturn("/api/health");
-
-        filter.doFilterInternal(request, response, chain);
-
-        verify(chain).doFilter(request, response);
-        verify(redis, never()).opsForValue();
-        verify(response, never()).setStatus(anyInt());
+    void getRequestBypassesFilter() throws Exception {
+        server.assertBypassed("GET", "/api/health");
     }
 
     @Test
-    void headRequestBypassesFilter() throws ServletException, IOException {
-        when(request.getMethod()).thenReturn("HEAD");
-        when(request.getRequestURI()).thenReturn("/dashboard/api/me");
-
-        filter.doFilterInternal(request, response, chain);
-
-        verify(chain).doFilter(request, response);
-        verify(redis, never()).opsForValue();
+    void headRequestBypassesFilter() throws Exception {
+        server.assertBypassed("HEAD", "/dashboard/api/me");
     }
 
     @Test
-    void postWithoutIdempotencyKeyPasses() throws ServletException, IOException {
-        when(request.getMethod()).thenReturn("POST");
-        when(request.getRequestURI()).thenReturn("/api/convert");
-        when(request.getHeader("Idempotency-Key")).thenReturn(null);
-
-        filter.doFilterInternal(request, response, chain);
-
-        verify(chain).doFilter(request, response);
-        verify(redis, never()).opsForValue();
-        verify(response, never()).setStatus(anyInt());
+    void postWithoutIdempotencyKeyPasses() throws Exception {
+        assertThat(server.request("POST", "/api/convert", null).statusCode()).isEqualTo(200);
+        assertThat(server.calls()).isEqualTo(1);
     }
 
     @Test
-    void postWithBlankIdempotencyKeyPasses() throws ServletException, IOException {
-        when(request.getMethod()).thenReturn("POST");
-        when(request.getRequestURI()).thenReturn("/api/convert");
-        when(request.getHeader("Idempotency-Key")).thenReturn("   ");
-
-        filter.doFilterInternal(request, response, chain);
-
-        verify(chain).doFilter(request, response);
-        verify(redis, never()).opsForValue();
+    void postWithBlankIdempotencyKeyPasses() throws Exception {
+        assertThat(server.request("POST", "/api/convert", "   ").statusCode()).isEqualTo(200);
+        assertThat(server.calls()).isEqualTo(1);
     }
 
     @Test
-    void postWithValidKeyFirstTimePasses() throws ServletException, IOException {
-        String key = "abc123def456-789012345_XYZ";
-        when(request.getMethod()).thenReturn("POST");
-        when(request.getRequestURI()).thenReturn("/api/convert");
-        when(request.getHeader("Idempotency-Key")).thenReturn(key);
-        when(ops.setIfAbsent(anyString(), anyString(), any(Duration.class))).thenReturn(true);
-
-        filter.doFilterInternal(request, response, chain);
-
-        verify(chain).doFilter(request, response);
-        verify(ops).setIfAbsent(eq("idempotency:/api/convert:" + key), anyString(), eq(Duration.ofHours(24)));
-        verify(response, never()).setStatus(anyInt());
+    void postWithValidKeyFirstTimePasses() throws Exception {
+        String key = server.newKey();
+        assertThat(server.request("POST", "/api/convert", key).statusCode()).isEqualTo(200);
+        assertThat(server.calls()).isEqualTo(1);
+        String redisKey = server.ownedKey("/api/convert", key);
+        assertThat(server.redis.opsForValue().get(redisKey)).isNotBlank();
+        assertThat(server.redis.getExpire(redisKey, TimeUnit.SECONDS)).isBetween(86390L, 86400L);
     }
 
     @Test
     void inconclusiveAcquireReplyDoesNotReleaseAnotherRequestsReservation() throws Exception {
-        when(request.getMethod()).thenReturn("POST");
-        when(request.getRequestURI()).thenReturn("/api/convert");
-        when(request.getHeader("Idempotency-Key")).thenReturn("synthetic-key-1234567");
-        when(ops.setIfAbsent(anyString(), anyString(), any(Duration.class))).thenReturn(null);
-        when(response.getStatus()).thenReturn(422);
-
-        filter.doFilterInternal(request, response, chain);
-
-        verify(chain).doFilter(request, response);
-        verify(redis, never()).execute(any(org.springframework.data.redis.core.script.RedisScript.class),
-                any(), anyString());
+        server.close();
+        server = new IdempotencyHttpHarness(directory, true, true, false);
+        String key = server.newKey();
+        String redisKey = server.ownedKey("/api/convert", key);
+        server.redis.opsForValue().set(redisKey, "other-owner", Duration.ofMinutes(1));
+        assertThat(server.request("POST", "/api/convert?number=-1", key).statusCode()).isEqualTo(422);
+        assertThat(server.calls()).isEqualTo(1);
+        await().atMost(Duration.ofSeconds(10)).untilAsserted(() ->
+                assertThat(server.transactionResults.get()).hasSize(2));
+        assertThat(server.transactionResults.get().get(1)).isIn(false, null);
+        assertThat(server.redis.opsForValue().get(redisKey)).isEqualTo("other-owner");
     }
 
     @Test
     void rejectedRequestIsStillReturnedWhenReleaseFails() throws Exception {
-        when(request.getMethod()).thenReturn("POST");
-        when(request.getRequestURI()).thenReturn("/api/convert");
-        when(request.getHeader("Idempotency-Key")).thenReturn("synthetic-key-1234567");
-        when(ops.setIfAbsent(anyString(), anyString(), any(Duration.class))).thenReturn(true);
-        when(response.getStatus()).thenReturn(422);
-        when(redis.execute(any(org.springframework.data.redis.core.script.RedisScript.class), any(), anyString()))
-                .thenThrow(new org.springframework.dao.DataAccessResourceFailureException("fixture"));
-
-        filter.doFilterInternal(request, response, chain);
-
-        verify(chain).doFilter(request, response);
-        verify(redis).execute(any(org.springframework.data.redis.core.script.RedisScript.class),
-                eq(java.util.List.of("idempotency:/api/convert:synthetic-key-1234567")), anyString());
+        server.close();
+        server = new IdempotencyHttpHarness(directory, true, false, true);
+        Logger logger = (Logger) LoggerFactory.getLogger(IdempotencyKeyFilter.class);
+        var appender = new ListAppender<ILoggingEvent>();
+        appender.start();
+        logger.addAppender(appender);
+        try {
+            String key = server.newKey();
+            assertThat(server.request("POST", "/api/convert?number=-1", key).statusCode()).isEqualTo(422);
+            assertThat(server.calls()).isEqualTo(1);
+            assertThat(server.redis.opsForValue().get(server.ownedKey("/api/convert", key))).isNotBlank();
+            await().atMost(Duration.ofSeconds(10)).untilAsserted(() ->
+                    assertThat(appender.list).anyMatch(event -> event.getLevel() == Level.WARN
+                            && event.getFormattedMessage().contains("Redis unavailable while releasing")));
+        } finally {
+            logger.detachAppender(appender);
+            appender.stop();
+        }
     }
 
     @Test
-    void postWithDuplicateKeyReturns409() throws ServletException, IOException {
-        String key = "duplicate-key-aaaabbbbccccdddd";
-        when(request.getMethod()).thenReturn("POST");
-        when(request.getRequestURI()).thenReturn("/api/convert");
-        when(request.getHeader("Idempotency-Key")).thenReturn(key);
-        when(ops.setIfAbsent(anyString(), anyString(), any(Duration.class))).thenReturn(false);
-
-        filter.doFilterInternal(request, response, chain);
-
-        verify(chain, never()).doFilter(request, response);
-        verify(response).setStatus(HttpServletResponse.SC_CONFLICT);
-        verify(response).setContentType("application/json");
-        verify(response).setCharacterEncoding("UTF-8");
-        assertThat(responseContent.toString()).contains("duplicate_request");
+    void postWithDuplicateKeyReturns409() throws Exception {
+        String key = server.newKey();
+        assertThat(server.request("POST", "/api/convert", key).statusCode()).isEqualTo(200);
+        var duplicate = server.request("POST", "/api/convert", key);
+        assertThat(duplicate.statusCode()).isEqualTo(409);
+        assertThat(duplicate.headers().firstValue("Content-Type")).contains("application/json;charset=UTF-8");
+        assertThat(duplicate.body()).contains("duplicate_request");
+        assertThat(server.calls()).isEqualTo(1);
     }
 
     @Test
-    void invalidKeyFormatTooShortReturns400() throws ServletException, IOException {
-        when(request.getMethod()).thenReturn("POST");
-        when(request.getRequestURI()).thenReturn("/api/convert");
-        when(request.getHeader("Idempotency-Key")).thenReturn("short");
+    void invalidKeyFormatTooShortReturns400() throws Exception { server.assertInvalid("short"); }
 
-        filter.doFilterInternal(request, response, chain);
+    @Test
+    void invalidKeyFormatTooLongReturns400() throws Exception { server.assertInvalid("a".repeat(200)); }
 
-        verify(chain, never()).doFilter(request, response);
-        verify(response).setStatus(HttpServletResponse.SC_BAD_REQUEST);
-        verify(redis, never()).opsForValue();
+    @Test
+    void invalidKeyFormatBadCharsReturns400() throws Exception {
+        server.assertInvalid("abc def ghi; drop table; <script>");
     }
 
     @Test
-    void invalidKeyFormatTooLongReturns400() throws ServletException, IOException {
-        when(request.getMethod()).thenReturn("POST");
-        when(request.getRequestURI()).thenReturn("/api/convert");
-        when(request.getHeader("Idempotency-Key")).thenReturn("a".repeat(200));
+    void putRequestWithKeyIsChecked() throws Exception { server.assertReserved("PUT", "/dashboard/api/me/settings"); }
 
-        filter.doFilterInternal(request, response, chain);
+    @Test
+    void deleteRequestWithKeyIsChecked() throws Exception { server.assertReserved("DELETE", "/dashboard/api/me/resource"); }
 
-        verify(chain, never()).doFilter(request, response);
-        verify(response).setStatus(HttpServletResponse.SC_BAD_REQUEST);
+    @Test
+    void patchRequestWithKeyIsChecked() throws Exception { server.assertReserved("PATCH", "/dashboard/api/me"); }
+
+    @Test
+    void redisFailureDoesNotBlockRequest() throws Exception {
+        server.close();
+        server = new IdempotencyHttpHarness(directory, true, false, false, true);
+        assertThat(server.request("POST", "/api/convert", server.newKey()).statusCode()).isEqualTo(200);
+        assertThat(server.calls()).isEqualTo(1);
     }
 
     @Test
-    void invalidKeyFormatBadCharsReturns400() throws ServletException, IOException {
-        when(request.getMethod()).thenReturn("POST");
-        when(request.getRequestURI()).thenReturn("/api/convert");
-        when(request.getHeader("Idempotency-Key")).thenReturn("abc\ndef ghi; drop table; <script>");
-
-        filter.doFilterInternal(request, response, chain);
-
-        verify(chain, never()).doFilter(request, response);
-        verify(response).setStatus(HttpServletResponse.SC_BAD_REQUEST);
-        verify(redis, never()).opsForValue();
+    void redisFailureFailClosedReturns503() throws Exception {
+        server.close();
+        server = new IdempotencyHttpHarness(directory, false, false, false, true);
+        var response = server.request("POST", "/api/convert", server.newKey());
+        assertThat(response.statusCode()).isEqualTo(503);
+        assertThat(response.headers().firstValue("Retry-After")).contains("5");
+        assertThat(response.headers().firstValue("Content-Type")).contains("application/json;charset=UTF-8");
+        assertThat(response.body()).contains("idempotency_backend_unavailable");
+        assertThat(server.calls()).isZero();
     }
 
     @Test
-    void putRequestWithKeyIsChecked() throws ServletException, IOException {
-        String key = "put-key-valid-1234567890abcd";
-        when(request.getMethod()).thenReturn("PUT");
-        when(request.getRequestURI()).thenReturn("/dashboard/api/me/settings");
-        when(request.getHeader("Idempotency-Key")).thenReturn(key);
-        when(ops.setIfAbsent(anyString(), anyString(), any(Duration.class))).thenReturn(true);
-
-        filter.doFilterInternal(request, response, chain);
-
-        verify(ops).setIfAbsent(anyString(), anyString(), any(Duration.class));
-        verify(chain).doFilter(request, response);
-    }
-
-    @Test
-    void deleteRequestWithKeyIsChecked() throws ServletException, IOException {
-        String key = "delete-valid-1234567890abcdef";
-        when(request.getMethod()).thenReturn("DELETE");
-        when(request.getRequestURI()).thenReturn("/dashboard/api/me/resource");
-        when(request.getHeader("Idempotency-Key")).thenReturn(key);
-        when(ops.setIfAbsent(anyString(), anyString(), any(Duration.class))).thenReturn(true);
-
-        filter.doFilterInternal(request, response, chain);
-
-        verify(ops).setIfAbsent(anyString(), anyString(), any(Duration.class));
-        verify(chain).doFilter(request, response);
-    }
-
-    @Test
-    void patchRequestWithKeyIsChecked() throws ServletException, IOException {
-        String key = "patch-valid-1234567890abcdefg";
-        when(request.getMethod()).thenReturn("PATCH");
-        when(request.getRequestURI()).thenReturn("/dashboard/api/me");
-        when(request.getHeader("Idempotency-Key")).thenReturn(key);
-        when(ops.setIfAbsent(anyString(), anyString(), any(Duration.class))).thenReturn(true);
-
-        filter.doFilterInternal(request, response, chain);
-
-        verify(ops).setIfAbsent(anyString(), anyString(), any(Duration.class));
-        verify(chain).doFilter(request, response);
-    }
-
-    @Test
-    void redisFailureDoesNotBlockRequest() throws ServletException, IOException {
-        String key = "redis-failure-valid-12345678";
-        when(request.getMethod()).thenReturn("POST");
-        when(request.getRequestURI()).thenReturn("/api/convert");
-        when(request.getHeader("Idempotency-Key")).thenReturn(key);
-        when(ops.setIfAbsent(anyString(), anyString(), any(Duration.class)))
-                .thenThrow(new org.springframework.data.redis.RedisConnectionFailureException("redis down"));
-
-        filter.doFilterInternal(request, response, chain);
-
-        verify(chain).doFilter(request, response);
-        verify(response, never()).setStatus(anyInt());
-    }
-
-    @Test
-    void redisFailureFailClosedReturns503() throws ServletException, IOException {
-        IdempotencyKeyFilter failClosedFilter = new IdempotencyKeyFilter(redis, false);
-        String key = "redis-failure-failclosed-123";
-        when(request.getMethod()).thenReturn("POST");
-        when(request.getRequestURI()).thenReturn("/api/convert");
-        when(request.getHeader("Idempotency-Key")).thenReturn(key);
-        when(ops.setIfAbsent(anyString(), anyString(), any(Duration.class)))
-                .thenThrow(new org.springframework.data.redis.RedisConnectionFailureException("redis down"));
-
-        failClosedFilter.doFilterInternal(request, response, chain);
-
-        verify(chain, never()).doFilter(request, response);
-        verify(response).setStatus(HttpServletResponse.SC_SERVICE_UNAVAILABLE);
-        verify(response).setHeader("Retry-After", "5");
-        verify(response).setContentType("application/json");
-        assertThat(responseContent.toString()).contains("idempotency_backend_unavailable");
-    }
-
-    @Test
-    void differentUrisWithSameKeyAreIndependent() throws ServletException, IOException {
-        String key = "independent-key-valid-1234567";
-        when(request.getMethod()).thenReturn("POST");
-        when(request.getRequestURI()).thenReturn("/api/convert");
-        when(request.getHeader("Idempotency-Key")).thenReturn(key);
-        when(ops.setIfAbsent(eq("idempotency:/api/convert:" + key), anyString(), any(Duration.class)))
-                .thenReturn(true);
-
-        filter.doFilterInternal(request, response, chain);
-
-        verify(ops).setIfAbsent(eq("idempotency:/api/convert:" + key), anyString(), any(Duration.class));
+    void differentUrisWithSameKeyAreIndependent() throws Exception {
+        String key = server.newKey();
+        assertThat(server.request("POST", "/api/convert", key).statusCode()).isEqualTo(200);
+        assertThat(server.request("POST", "/dashboard/api/me", key).statusCode()).isEqualTo(200);
+        assertThat(server.redis.hasKey(server.ownedKey("/api/convert", key))).isTrue();
+        assertThat(server.redis.hasKey(server.ownedKey("/dashboard/api/me", key))).isTrue();
+        assertThat(server.calls()).isEqualTo(2);
     }
 
     @Test
     void maintenanceRejectsBeforeReservingIdempotencyKey() throws Exception {
-        when(request.getMethod()).thenReturn("POST");
-        when(request.getRequestURI()).thenReturn("/api/convert");
-        when(redis.getExpire("tg:maintenance_until", java.util.concurrent.TimeUnit.MILLISECONDS))
-                .thenReturn(60001L);
-        filter.doFilterInternal(request, response, chain);
-        verify(response).setHeader("Retry-After", "61");
-        verify(response).setStatus(503);
-        verify(chain, never()).doFilter(request, response);
-        assertThat(responseContent.toString()).contains("maintenance");
+        server.maintenance(Duration.ofSeconds(61));
+        String key = server.newKey();
+        var response = server.request("POST", "/api/convert", key);
+        assertThat(response.statusCode()).isEqualTo(503);
+        assertThat(Integer.parseInt(response.headers().firstValue("Retry-After").orElseThrow())).isBetween(60, 61);
+        assertThat(response.body()).contains("maintenance");
+        assertThat(server.redis.hasKey(server.ownedKey("/api/convert", key))).isFalse();
+        assertThat(server.calls()).isZero();
     }
 
     @Test
     void maintenanceRejectsMalformedAndStaleTaskReferences() throws Exception {
-        when(request.getMethod()).thenReturn("POST");
-        when(request.getRequestURI()).thenReturn("/api/convert");
-        when(request.getHeader("X-Export-Task")).thenReturn("invalid task", "expired");
-        when(redis.getExpire("tg:maintenance_until", java.util.concurrent.TimeUnit.MILLISECONDS))
-                .thenReturn(1L);
-        filter.doFilterInternal(request, response, chain);
-        filter.doFilterInternal(request, response, chain);
-        verify(response, org.mockito.Mockito.times(2)).setHeader("Retry-After", "1");
-        verify(redis, never()).hasKey("job:processing:invalid task");
-        verify(redis).hasKey("job:processing:expired");
-        verify(chain, never()).doFilter(request, response);
+        server.maintenance(Duration.ofSeconds(5));
+        var malformed = server.request("POST", "/api/convert", null, "invalid task");
+        var stale = server.request("POST", "/api/convert", null, "expired");
+        assertThat(malformed.statusCode()).isEqualTo(503);
+        assertThat(stale.statusCode()).isEqualTo(503);
+        assertThat(Integer.parseInt(malformed.headers().firstValue("Retry-After").orElseThrow())).isBetween(1, 5);
+        assertThat(Integer.parseInt(stale.headers().firstValue("Retry-After").orElseThrow())).isBetween(1, 5);
+        assertThat(server.calls()).isZero();
+
+        server.close();
+        server = new IdempotencyHttpHarness(directory, true, false, true);
+        server.maintenance(Duration.ofSeconds(5));
+        // EXISTS is denied for the filter connection, so a malformed task must be rejected without looking it up.
+        assertThat(server.request("POST", "/api/convert", null, "invalid task").statusCode()).isEqualTo(503);
+        assertThat(server.request("POST", "/api/convert", null, "expired").statusCode()).isEqualTo(200);
+        assertThat(server.calls()).isEqualTo(1);
     }
 
     @Test
     void absentMaintenanceDeadlineAllowsNormalConversion() throws Exception {
-        when(request.getMethod()).thenReturn("POST");
-        when(request.getRequestURI()).thenReturn("/api/convert");
-        when(redis.getExpire("tg:maintenance_until", java.util.concurrent.TimeUnit.MILLISECONDS))
-                .thenReturn(null);
-        filter.doFilterInternal(request, response, chain);
-        verify(chain).doFilter(request, response);
+        assertThat(server.redis.hasKey("tg:maintenance_until")).isFalse();
+        assertThat(server.request("POST", "/api/convert", null).statusCode()).isEqualTo(200);
+        assertThat(server.calls()).isEqualTo(1);
     }
 
     @Test
     void maintenanceAllowsInFlightConversion() throws Exception {
-        when(request.getMethod()).thenReturn("POST");
-        when(request.getRequestURI()).thenReturn("/api/convert");
-        when(request.getHeader("X-Export-Task")).thenReturn("export_abc");
-        when(redis.getExpire("tg:maintenance_until", java.util.concurrent.TimeUnit.MILLISECONDS))
-                .thenReturn(100L);
-        when(redis.hasKey("job:processing:export_abc")).thenReturn(true);
-        filter.doFilterInternal(request, response, chain);
-        verify(chain).doFilter(request, response);
+        server.maintenance(Duration.ofSeconds(5));
+        String task = "export_" + UUID.randomUUID().toString().replace("-", "");
+        server.put("job:processing:" + task, "1", Duration.ofMinutes(1));
+        assertThat(server.request("POST", "/api/convert", null, task).statusCode()).isEqualTo(200);
+        assertThat(server.calls()).isEqualTo(1);
+    }
+}
+
+/** Real Tomcat and Redis; the servlet validates input and counts requests reaching it. */
+final class IdempotencyHttpHarness implements AutoCloseable {
+    private final Tomcat tomcat = new Tomcat();
+    private final AtomicInteger calls = new AtomicInteger();
+    final AtomicReference<List<Object>> transactionResults = new AtomicReference<>();
+    private final List<String> ownedKeys = new ArrayList<>();
+    private final LettuceConnectionFactory adminFactory;
+    private final LettuceConnectionFactory filterFactory;
+    final StringRedisTemplate redis;
+    private final StringRedisTemplate filterRedis;
+    private final String aclUser;
+    private final String maintenanceOwner = UUID.randomUUID().toString();
+    private boolean ownsMaintenance;
+
+    IdempotencyHttpHarness(Path directory, boolean failOpen, boolean transaction, boolean denyScripts) throws Exception {
+        this(directory, failOpen, transaction, denyScripts, false);
+    }
+
+    IdempotencyHttpHarness(Path directory, boolean failOpen, boolean transaction, boolean denyScripts,
+                           boolean unavailable) throws Exception {
+        String host = requiredEnv("TEC_TEST_REDIS_HOST");
+        int port = Integer.parseInt(requiredEnv("TEC_TEST_REDIS_PORT"));
+        adminFactory = factory(host, port, null, null);
+        redis = template(adminFactory);
+        assertThat(redis.hasKey("tg:maintenance_until")).as("test Redis database 12 must not be under maintenance")
+                .isFalse();
+        if (denyScripts) {
+            aclUser = "tec_test_" + UUID.randomUUID().toString().replace("-", "");
+            String password = UUID.randomUUID().toString();
+            acl("SETUSER", aclUser, "on", ">" + password, "~*", "+@all", "-eval", "-evalsha", "-exists");
+            filterFactory = factory(host, port, aclUser, password);
+        } else if (unavailable) {
+            aclUser = null;
+            int unusedPort;
+            try (var socket = new java.net.ServerSocket(0)) { unusedPort = socket.getLocalPort(); }
+            filterFactory = factory("127.0.0.1", unusedPort, null, null);
+        } else {
+            aclUser = null;
+            filterFactory = adminFactory;
+        }
+        filterRedis = filterFactory == adminFactory ? redis : template(filterFactory);
+
+        tomcat.setBaseDir(directory.resolve("tomcat-" + UUID.randomUUID()).toString());
+        tomcat.setHostname("127.0.0.1");
+        tomcat.setPort(0);
+        tomcat.getConnector().setProperty("address", "127.0.0.1");
+        Context context = tomcat.addContext("", directory.toString());
+        Tomcat.addServlet(context, "counter", new HttpServlet() {
+            @Override
+            protected void service(HttpServletRequest request, HttpServletResponse response) throws IOException {
+                calls.incrementAndGet();
+                String number = request.getParameter("number");
+                if (number != null && Integer.parseInt(number) < 0) {
+                    response.sendError(422, "number must be non-negative");
+                    return;
+                }
+                response.setContentType("text/plain");
+                response.getWriter().write(Integer.toString(calls.get()));
+            }
+        });
+        context.addServletMappingDecoded("/", "counter");
+        if (transaction) {
+            Filter beginTransaction = (request, response, chain) -> {
+                try {
+                    filterRedis.execute(new SessionCallback<Object>() {
+                        @Override
+                        @SuppressWarnings({"rawtypes", "unchecked"})
+                        public Object execute(RedisOperations operations) {
+                            operations.multi();
+                            try {
+                                chain.doFilter(request, response);
+                                transactionResults.set(operations.exec());
+                                return null;
+                            } catch (IOException | ServletException exception) {
+                                operations.discard();
+                                throw new IllegalStateException(exception);
+                            }
+                        }
+                    });
+                } catch (RuntimeException exception) {
+                    throw new ServletException(exception);
+                }
+            };
+            addFilter(context, "transaction", beginTransaction);
+        }
+        addFilter(context, "idempotency", new IdempotencyKeyFilter(filterRedis, failOpen));
+        tomcat.start();
+    }
+
+    private static void addFilter(Context context, String name, Filter filter) {
+        var definition = new FilterDef();
+        definition.setFilterName(name);
+        definition.setFilter(filter);
+        context.addFilterDef(definition);
+        var mapping = new FilterMap();
+        mapping.setFilterName(name);
+        mapping.addURLPattern("/*");
+        mapping.setDispatcher(DispatcherType.REQUEST.name());
+        context.addFilterMap(mapping);
+    }
+
+    private static String requiredEnv(String name) {
+        String value = System.getenv(name);
+        if (value == null || value.isBlank()) throw new IllegalStateException(name + " is required");
+        return value;
+    }
+
+    private static LettuceConnectionFactory factory(String host, int port, String user, String password) {
+        var config = new RedisStandaloneConfiguration(host, port);
+        config.setDatabase(12);
+        if (user != null) {
+            config.setUsername(user);
+            config.setPassword(password);
+        }
+        var factory = new LettuceConnectionFactory(config);
+        factory.afterPropertiesSet();
+        factory.start();
+        return factory;
+    }
+
+    private static StringRedisTemplate template(LettuceConnectionFactory factory) {
+        var result = new StringRedisTemplate(factory);
+        result.afterPropertiesSet();
+        return result;
+    }
+
+    private void acl(String... arguments) {
+        byte[][] bytes = new byte[arguments.length][];
+        for (int i = 0; i < arguments.length; i++) bytes[i] = arguments[i].getBytes(StandardCharsets.UTF_8);
+        redis.execute((RedisCallback<Object>) connection -> connection.execute("ACL", bytes));
+    }
+
+    String newKey() { return "integ_" + UUID.randomUUID().toString().replace("-", ""); }
+
+    String ownedKey(String path, String key) {
+        String redisKey = IdempotencyKeyFilter.KEY_PREFIX + path + ":" + key;
+        if (!ownedKeys.contains(redisKey)) ownedKeys.add(redisKey);
+        return redisKey;
+    }
+
+    void put(String key, String value, Duration ttl) {
+        assertThat(redis.opsForValue().setIfAbsent(key, value, ttl)).isTrue();
+        ownedKeys.add(key);
+    }
+
+    void maintenance(Duration ttl) {
+        assertThat(redis.opsForValue().setIfAbsent("tg:maintenance_until", maintenanceOwner, ttl)).isTrue();
+        ownsMaintenance = true;
+    }
+
+    int calls() { return calls.get(); }
+
+    HttpResponse<String> request(String method, String path, String key) throws Exception {
+        return request(method, path, key, null);
+    }
+
+    HttpResponse<String> request(String method, String path, String key, String task) throws Exception {
+        var builder = HttpRequest.newBuilder(URI.create("http://127.0.0.1:"
+                + tomcat.getConnector().getLocalPort() + path)).timeout(Duration.ofSeconds(20))
+                .method(method, HttpRequest.BodyPublishers.noBody());
+        if (key != null) {
+            if (key.startsWith("integ_")) ownedKey(path.split("\\?", 2)[0], key);
+            builder.header("Idempotency-Key", key);
+        }
+        if (task != null) builder.header("X-Export-Task", task);
+        try (var client = HttpClient.newHttpClient()) {
+            return client.send(builder.build(), HttpResponse.BodyHandlers.ofString());
+        }
+    }
+
+    void assertBypassed(String method, String path) throws Exception {
+        String key = newKey();
+        assertThat(request(method, path, key).statusCode()).isEqualTo(200);
+        assertThat(calls()).isEqualTo(1);
+        assertThat(redis.hasKey(ownedKey(path, key))).isFalse();
+    }
+
+    void assertInvalid(String key) throws Exception {
+        var response = request("POST", "/api/convert", key);
+        assertThat(response.statusCode()).isEqualTo(400);
+        assertThat(calls()).isZero();
+        assertThat(redis.hasKey(ownedKey("/api/convert", key))).isFalse();
+    }
+
+    void assertReserved(String method, String path) throws Exception {
+        String key = newKey();
+        assertThat(request(method, path, key).statusCode()).isEqualTo(200);
+        assertThat(calls()).isEqualTo(1);
+        assertThat(redis.hasKey(ownedKey(path, key))).isTrue();
+    }
+
+    @Override
+    public void close() throws Exception {
+        try {
+            tomcat.stop();
+            tomcat.destroy();
+            if (!ownedKeys.isEmpty()) redis.delete(ownedKeys);
+            if (ownsMaintenance && maintenanceOwner.equals(redis.opsForValue().get("tg:maintenance_until"))) {
+                redis.delete("tg:maintenance_until");
+            }
+            if (aclUser != null) com.tcleaner.RedisTestAcl.deleteUser(aclUser);
+        } finally {
+            if (filterFactory != adminFactory) filterFactory.destroy();
+            adminFactory.destroy();
+        }
     }
 }

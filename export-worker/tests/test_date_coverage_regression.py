@@ -2,12 +2,36 @@
 import pytest
 from message_cache import MessageCache
 from models import ExportedMessage
+from .redis_fixture import redis_client
 
 
 def _msg(msg_id: int, iso_date: str) -> ExportedMessage:
     return ExportedMessage(
         id=msg_id, type="message", date=iso_date, text=f"message-{msg_id}"
     )
+
+
+@pytest.mark.asyncio
+async def test_disconnected_telegram_never_marks_date_coverage(tmp_path):
+    from main import ExportWorker
+    from models import ExportRequest
+    from pyrogram_client import TelegramClient
+
+    worker = ExportWorker()
+    worker.telegram_client = TelegramClient()
+    worker.message_cache = MessageCache(db_path=str(tmp_path / "disconnected.db"))
+    await worker.message_cache.initialize()
+    job = ExportRequest(task_id="disconnected", user_id=1, chat_id=789,
+                        from_date="2025-01-01", to_date="2025-01-02")
+    try:
+        with pytest.raises(RuntimeError, match="Not connected to Telegram"):
+            await worker._export_with_date_cache(job)
+        assert await worker.message_cache.get_cached_date_ranges(789) == []
+        assert await worker.message_cache.get_missing_date_ranges(789, "2025-01-01", "2025-01-02") == [
+            ("2025-01-01", "2025-01-02")
+        ]
+    finally:
+        await worker.message_cache.close()
 
 
 @pytest.mark.asyncio
@@ -74,8 +98,7 @@ async def test_legacy_inferred_date_coverage_invalidated_once_without_deleting_m
 
 
 @pytest.mark.asyncio
-async def test_cancelled_batch_is_durable_but_never_marks_date_covered(tmp_path):
-    from unittest.mock import AsyncMock
+async def test_cancelled_batch_is_durable_but_never_marks_date_covered(tmp_path, redis_client):
     from main import ExportWorker
     from models import ExportRequest
 
@@ -83,9 +106,10 @@ async def test_cancelled_batch_is_durable_but_never_marks_date_covered(tmp_path)
     await cache.initialize()
     worker = ExportWorker()
     worker.message_cache = cache
-    worker.is_cancelled = AsyncMock(return_value=True)
+    worker.control_redis = redis_client
     worker._CACHE_BATCH_SIZE = 1
     job = ExportRequest(task_id="cancel-test", user_id=1, chat_id=789, user_chat_id=1)
+    await redis_client.set(f"cancel_export:{job.task_id}", "1")
 
     async def partial_history():
         yield _msg(20, "2026-12-09T01:00:00+00:00")
@@ -93,6 +117,7 @@ async def test_cancelled_batch_is_durable_but_never_marks_date_covered(tmp_path)
     try:
         result = await worker._run_batch_loop(job, partial_history(), tracker=None)
         assert result is None
+        assert ("GET", f"cancel_export:{job.task_id}") in redis_client.commands
         assert [msg.id for msg in await cache.get_messages(789, 20, 20)] == [20]
         assert await cache.get_cached_date_ranges(789) == []
         assert await cache.get_missing_date_ranges(789, "2026-12-09", "2026-12-09") == [

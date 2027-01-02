@@ -148,24 +148,36 @@ print(worker["image"], int(env["EXPORT_MIN_FREE_DISK_MB"]))
   else
     cache_previous_compatible || { cache_refusal "previous worker schema"; return 1; }
   fi
-  CACHE_MODE=$(docker run "${CACHE_FLAGS[@]}" --mount "type=bind,src=$CACHE_VOLUME,dst=/data/cache,readonly" \
+  local -a policy=()
+  if [[ ${CACHE_POLICY:-keep} != migrate ]]; then policy=(-e CACHE_KEEP_LEGACY=1); fi
+  CACHE_MODE=$(docker run "${CACHE_FLAGS[@]}" "${policy[@]}" --mount "type=bind,src=$CACHE_VOLUME,dst=/data/cache,readonly" \
     "$CACHE_IMAGE" -B cache_migration.py "$CACHE_SHA" preflight 30 --preflight "${CACHE_FRESH[@]}") ||
     { cache_refusal "read-only database check"; return 1; }
 }
 
+cache_set_deadline() {
+  local remaining=$CACHE_JOB_LEFT
+  # Count backup and pulls against the same SSH window. Reserve time for exit.
+  if (( remaining > 1800 )); then remaining=1800; fi
+  CACHE_END=$((CACHE_BEGIN + remaining - 30))
+}
+
 deployment_cache_preflight() {
-  local remaining
   cache_prepare || return 1
   CACHE_FLAGS+=(--mount "type=bind,src=$CACHE_VOLUME,dst=/data/cache")
   CACHE_MIGRATION_SECONDS=30
   CACHE_RESTORE_SECONDS=60
   case $CACHE_MODE in
     fresh|incremental) CACHE_FLAGS+=(-e CACHE_CHECK_ONLY=1) ;;
+    preserve)
+      cache_set_deadline
+      CACHE_MIGRATION_SECONDS=180
+      cache_time_left 180 || { cache_refusal "cache validation time budget"; return 1; }
+      CACHE_FLAGS+=(-e CACHE_KEEP_LEGACY=1 -e CACHE_CHECK_ONLY=1) ;;
     legacy|pending)
+      [[ ${CACHE_POLICY:-keep} == migrate ]] || { cache_refusal "migration requires explicit release"; return 1; }
       if [[ $CACHE_MODE == pending ]]; then CACHE_START_BLOCKED=1; fi
-      remaining=$((CACHE_JOB_LEFT - 30))
-      if (( remaining > 1500 )); then remaining=1500; fi
-      CACHE_END=$((CACHE_BEGIN + remaining))
+      cache_set_deadline
       cache_calibrate || return 1
       CACHE_FLAGS+=(-e CACHE_APPROVAL=1 -e "CACHE_TRIAL_MAX_BYTES=$CACHE_TRIAL_MAX_BYTES" -e "CACHE_RESTORE_SECONDS=$CACHE_RESTORE_SECONDS") ;;
     *) cache_refusal "unknown database mode"; return 1 ;;
@@ -193,9 +205,9 @@ deployment_cache_migrate() {
   status=$(docker inspect --format '{{.Image}} {{.State.Status}} {{.State.StartedAt}}' "$CANDIDATE_WORKER_ID") || return 1
   [[ $status == "$expected_image created 0001-01-01T00:00:00Z" ]] || return 1
   cache_no_owners || return 1
-  if [[ $CACHE_MODE == legacy || $CACHE_MODE == pending ]]; then
+  if [[ $CACHE_MODE == legacy || $CACHE_MODE == pending || $CACHE_MODE == preserve ]]; then
     if ! cache_time_left 0; then
-      if [[ $CACHE_MODE == legacy ]] && deployment_cache_idle && cache_previous_compatible installed; then
+      if [[ $CACHE_MODE != pending ]] && deployment_cache_idle && cache_previous_compatible installed; then
         CACHE_START_BLOCKED=0
       fi
       return 1
@@ -208,6 +220,7 @@ deployment_cache_migrate() {
     return 0
   fi
   deployment_cache_idle || return 1
+  cache_no_owners || return 1
   if docker run "${CACHE_FLAGS[@]}" "$CACHE_IMAGE" -B cache_migration.py \
       "$CACHE_SHA" "$CANDIDATE_WORKER_ID" "$CACHE_RESTORE_SECONDS" --confirm-previous; then
     CACHE_START_BLOCKED=0
@@ -257,8 +270,9 @@ cache_recover_checkpoint() {
 cache_finish_interrupted() {
   [[ -n ${CACHE_RECOVERY_WORKER:-} ]] || return 0
   CANDIDATE_WORKER_ID="$CACHE_RECOVERY_WORKER" deployment_cache_migrate "$CACHE_RECOVERY_IMAGE" || return 1
+  unset CACHE_COPY_START
   CACHE_START_BLOCKED=0
-  if [[ $CACHE_MODE != fresh ]]; then CACHE_MODE=incremental; fi
+  if [[ $CACHE_MODE != fresh && $CACHE_MODE != preserve ]]; then CACHE_MODE=incremental; fi
   CACHE_FLAGS+=(-e CACHE_CHECK_ONLY=1)
 }
 

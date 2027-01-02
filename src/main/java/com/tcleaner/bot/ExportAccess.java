@@ -34,8 +34,12 @@ public class ExportAccess {
     }
 
     boolean requiresPremium(long owner, String fromDate) {
-        return (fromDate == null || LocalDateTime.parse(fromDate).toLocalDate().isBefore(firstFreeDate()))
+        return (fromDate == null || parseDate(fromDate).isBefore(firstFreeDate()))
                 && historyLocked(owner);
+    }
+
+    private static LocalDate parseDate(String value) {
+        return value.indexOf('T') >= 0 ? LocalDateTime.parse(value).toLocalDate() : LocalDate.parse(value);
     }
 
     public static final class PremiumRequired extends RuntimeException { }
