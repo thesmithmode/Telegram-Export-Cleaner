@@ -43,6 +43,10 @@ class LocalMavenRepository:
             f"pid {root / 'nginx.pid'}; error_log {root / 'error.log'};\n"
             "events { worker_connections 64; }\n"
             "http { limit_conn_zone $binary_remote_addr zone=per_client:1m;\n"
+            # Above Resolver's five-minute limit, so one HTTP failure reaches
+            # the package wrapper immediately on each Maven invocation.
+            'map $status $retry_after { default ""; 429 600; 503 600; }\n'
+            "add_header Retry-After $retry_after always;\n"
             "log_format evidence '$status $uri $msec';\n"
             f"access_log {self.access_log} evidence;\n"
             f"server {{ listen 127.0.0.1:{self.port}; root {repository}; "
@@ -408,7 +412,7 @@ class CiGuards(unittest.TestCase):
                         ["bash", OPS / "maven-package.sh", "-U", "-s", str(repository.settings),
                          "-gs", str(repository.settings), "-Djava.net.useSystemProxies=false",
                          f"-Dmaven.repo.local={root / 'repository'}",
-                         "-Dmaven.wagon.http.retryHandler.count=0",
+                         "-Dmaven.resolver.transport=native",
                          "-Daether.connector.http.retryHandler.count=0", "-DskipTests"],
                         cwd=root, env=env, capture_output=True, text=True, timeout=180,
                     )

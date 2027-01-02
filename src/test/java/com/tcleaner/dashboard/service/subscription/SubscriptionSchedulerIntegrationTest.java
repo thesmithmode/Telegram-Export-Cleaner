@@ -318,6 +318,7 @@ class SubscriptionSchedulerIntegrationTest {
         entityManager.clear();
         var first = subscriptionRepo.findById(firstId).orElseThrow();
         first.setStatus(SubscriptionStatus.ACTIVE);
+        first.setPeriodHours(24);
         first.setDesiredTimeMsk(desired);
         first.setSinceDate(now.minusSeconds(25 * 3600));
         first.setLastRunAt(now.minusSeconds(25 * 3600));
@@ -330,6 +331,7 @@ class SubscriptionSchedulerIntegrationTest {
         var second = subscriptionService.create(otherOwner, otherChat.getId(), 24, desired, null);
         second.setSinceDate(now.minusSeconds(25 * 3600));
         subscriptionRepo.saveAndFlush(second);
+        assertThat(scheduler.isDue(first, now)).isTrue();
         scheduler.processCandidates(List.of(first, second), java.util.Map.of(otherChat.getId(), otherChat), now, 100);
         var payload = objectMapper.readTree(redis.opsForList().rightPop(queue));
         String task = payload.path("task_id").asText();
@@ -365,18 +367,20 @@ class SubscriptionSchedulerIntegrationTest {
         entityManager.clear();
         var candidate = subscriptionRepo.findById(id).orElseThrow();
         candidate.setStatus(SubscriptionStatus.ACTIVE);
-        candidate.setDesiredTimeMsk(java.time.ZonedDateTime.now(java.time.ZoneId.of("Europe/Moscow"))
+        candidate.setPeriodHours(24);
+        Instant now = Instant.now().truncatedTo(java.time.temporal.ChronoUnit.SECONDS);
+        candidate.setDesiredTimeMsk(now.atZone(java.time.ZoneId.of("Europe/Moscow"))
                 .plusMinutes(4).format(java.time.format.DateTimeFormatter.ofPattern("HH:mm")));
-        candidate.setSinceDate(Instant.now().minusSeconds(25 * 3600));
-        candidate.setLastRunAt(Instant.now().minusSeconds(25 * 3600));
+        Instant priorRun = now.minusSeconds(25 * 3600);
+        candidate.setSinceDate(priorRun);
+        candidate.setLastRunAt(priorRun);
         subscriptionRepo.saveAndFlush(candidate);
-        Instant priorRun = candidate.getLastRunAt();
         jdbc.execute("CREATE TEMP TRIGGER reject_subscription_claim BEFORE UPDATE ON chat_subscriptions "
                 + "WHEN NEW.id = " + id + " AND NEW.dispatch_pending = 1 AND OLD.dispatch_pending = 0 "
                 + "BEGIN SELECT RAISE(FAIL, 'claim write failed'); END");
         try {
-            assertThat(scheduler.isDue(candidate, Instant.now())).isTrue();
-            assertThat(scheduler.processCandidate(candidate, chat, Instant.now())).isFalse();
+            assertThat(scheduler.isDue(candidate, now)).isTrue();
+            assertThat(scheduler.processCandidate(candidate, chat, now)).isFalse();
             assertThat(redis.opsForList().size(queue)).isEqualTo(2);
             entityManager.clear();
             var saved = subscriptionRepo.findById(id).orElseThrow();

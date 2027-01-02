@@ -110,8 +110,8 @@ class ReleaseQueueGuardTests(DockerStack, unittest.TestCase):
         commands = [tuple(str(arg).upper() for arg in entry[3][:2]) for entry in reversed(entries)]
         observed = [command[0] if command[0] != "CLIENT" else " ".join(command)
                     for command in commands if command[0] in {"INFO", "EVAL_RO", "CLIENT"}]
-        self.assertEqual(observed, ["INFO", "EVAL_RO", "CLIENT PAUSE", "EVAL_RO",
-                                    "CLIENT LIST", "EVAL_RO", "CLIENT UNPAUSE"])
+        self.assertEqual(observed, ["INFO", "INFO", "EVAL_RO", "CLIENT PAUSE", "INFO", "EVAL_RO",
+                                    "CLIENT LIST", "INFO", "EVAL_RO", "CLIENT UNPAUSE"])
         self.assertEqual(self.docker("inspect", "--format", "{{.State.Status}}", self.worker), "exited")
         self.assertEqual(self.docker("inspect", "--format", "{{.State.Status}}",
                                      "telegram-export-java-bot"), "running")
@@ -263,15 +263,13 @@ class ReleaseQueueGuardTests(DockerStack, unittest.TestCase):
         self.assertEqual(self.docker("inspect", "--format", "{{.State.Status}}",
                                      "telegram-export-java-bot"), "running")
 
-    def test_real_stop_failure_does_not_restart_a_paused_worker(self):
+    def test_real_stop_failure_does_not_restart_worker(self):
         env = self.redis_guard_env()
         started = self.docker("inspect", "--format", "{{.State.StartedAt}}", self.worker)
         source = SCRIPT.read_text()
         log_function = source.split("\nlog() {", 1)[1].split("\n", 1)[0]
         start = "queue_guard_stop_worker() {"
         function = start + source.split(start, 1)[1].split("\n}\n", 1)[0] + "\n}\n"
-        self.docker("pause", self.worker)
-        self.addCleanup(self.docker_cleanup, "unpause", self.worker)
         command = f"""
             set -euo pipefail
             log() {{{log_function}
@@ -283,11 +281,13 @@ class ReleaseQueueGuardTests(DockerStack, unittest.TestCase):
             if queue_guard_stop_worker; then exit 1; fi
             [[ $stop_attempted == 1 && $safe_to_restart == 0 ]]
         """
-        result = subprocess.run(["bash", "-c", command], env=env | {"WORKER": self.worker},
-                                text=True, capture_output=True, timeout=30)
+        with tempfile.TemporaryDirectory() as tmp:
+            result = subprocess.run(["bash", "-c", command], env=env | {"WORKER": self.worker,
+                                    "DOCKER_HOST": "unix://" + tmp + "/absent.sock"},
+                                    text=True, capture_output=True, timeout=30)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("could not confirm worker stopped", result.stderr)
-        self.assertEqual(self.docker("inspect", "--format", "{{.State.Status}}", self.worker), "paused")
+        self.assertEqual(self.docker("inspect", "--format", "{{.State.Status}}", self.worker), "running")
         self.assertEqual(self.docker("inspect", "--format", "{{.State.StartedAt}}", self.worker), started)
         self.assertEqual(self.docker("inspect", "--format", "{{.State.Status}}",
                                      "telegram-export-java-bot"), "running")
@@ -484,9 +484,6 @@ class WorkerStartupRollbackTests(DockerStack, unittest.TestCase):
         subprocess.run(compose + ["up", "-d", "--no-deps", "java-bot"], env=env, check=True,
                        stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=60)
         java = self.docker("inspect", "--format", "{{.Id}}", "telegram-export-java-bot")
-        if scenario == "stop-failed":
-            self.docker("pause", java)
-            self.addCleanup(self.docker_cleanup, "unpause", java)
         if scenario == "uncertain":
             self.docker("run", "--rm", "--network", "none", "--user", "0:0",
                         "--mount", f"type=bind,src={cache},dst=/data/cache",
@@ -544,18 +541,19 @@ class WorkerStartupRollbackTests(DockerStack, unittest.TestCase):
                             "sh", "-c", 'chmod -R u+rwX /data/cache && chown -R "$1:$2" /data/cache',
                             "sh", str(os.getuid()), str(os.getgid()))
 
-    def startup_script(self):
+    def startup_script(self, scenario):
         workflow = (SCRIPT.parent.parent / ".github/workflows/build.yml").read_text()
         rollback = workflow.split("            rollback() {\n", 1)[1].split("\n            }", 1)[0]
         launch = workflow.split('            echo "Запускаем python-worker..."\n', 1)[1]
         launch = launch.split('            WORKER_OK=""', 1)[0]
+        fail_stop = 'export DOCKER_HOST="unix://$DEPLOY_ROOT/absent.sock"\n' if scenario == "stop-failed" else ""
         return (
             f"source {str((SCRIPT.parent / 'production-compose.sh').resolve())!r}\n"
             f"source {str((SCRIPT.parent / 'cache-deploy.sh').resolve())!r}\n"
             "CACHE_FRESH=()\nCACHE_START_BLOCKED=0\ncache_container_flags\n"
             'CACHE_FLAGS+=(--mount "type=bind,src=$CACHE_VOLUME,dst=/data/cache")\n'
             'CACHE_SCHEMA=$(cache_image_schema "$CACHE_IMAGE")\n'
-            "rollback() {\n" + textwrap.dedent(rollback) + "\n}\n" + textwrap.dedent(launch)
+            "rollback() {\n" + fail_stop + textwrap.dedent(rollback) + "\n}\n" + textwrap.dedent(launch)
         )
 
     def run_startup(self, scenario):
@@ -567,7 +565,7 @@ class WorkerStartupRollbackTests(DockerStack, unittest.TestCase):
                 "REQUIRE_DASHBOARD_DB", "RELEASE_GUARD", "CANDIDATE_WORKER_MAY_HAVE_RUN",
                 "DRAIN_TIMEOUT_SECONDS")
         command = ["sudo", "-n", "env", *(f"{key}={env[key]}" for key in keys),
-                   "bash", "-ec", self.startup_script()]
+                   "bash", "-e", "-o", "pipefail", "-c", self.startup_script(scenario)]
         result = subprocess.run(command, env=env,
                                 capture_output=True, text=True, timeout=180)
         return result, env, java
@@ -646,7 +644,7 @@ class WorkerStartupRollbackTests(DockerStack, unittest.TestCase):
         self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertIn("rollback blocked", result.stdout + result.stderr)
         self.assertEqual(self.docker("inspect", "--format", "{{.Id}}", "telegram-export-java-bot"), java)
-        self.assertEqual(self.docker("inspect", "--format", "{{.State.Status}}", java), "paused")
+        self.assertEqual(self.docker("inspect", "--format", "{{.State.Status}}", java), "running")
         self.assertEqual(self.docker("inspect", "--format", "{{.State.Status}}", "telegram-export-worker"), "created")
         self.assert_cache_preserved(env)
 
